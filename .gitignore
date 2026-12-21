@@ -1,0 +1,11 @@
+bin/
+obj/
+dist/
+*.user
+*.suo
+*.dll
+*.pdb
+*.zip
+.vs/
+.vscode/
+Directory.Build.props

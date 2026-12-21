@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- Copy this file to Directory.Build.props and point to your SPT 4.x installation folder -->
+    <SptRoot>C:\SPT</SptRoot>
+  </PropertyGroup>
+</Project>
