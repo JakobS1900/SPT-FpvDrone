@@ -16,10 +16,12 @@ namespace FpvDrone
     {
         private const float Gravity = 9.81f;
         private const float MaxSubstepDt = 0.012f;
-        private const float ThrustLinearity = 0.30f;
-        private const float IdleThrottle = 0.055f;
+        private const float ThrustLinearity = 0.16f;
+        private const float IdleThrottle = 0.045f;
         private const float KamikazeBotMinSpeed = 1.5f;
         public const float KamikazeArmingDelaySeconds = 0.8f;
+
+        private static float EffectiveGravity => Gravity * Mathf.Clamp(FpvConfig.GravityScale.Value, 0.85f, 1.50f);
 
         private readonly Transform _ownerRoot;
         private readonly int _worldMask;
@@ -61,6 +63,7 @@ namespace FpvDrone
         private Vector3 _prevVelocity;
         private int _bombsRemaining;
         private float _batterySagFactor = 1.0f;
+        private float _motorRpmNorm = IdleThrottle;
         private float _bellyBlend;
         private float _flightAge;
         private float _altSampleTimer;
@@ -75,7 +78,9 @@ namespace FpvDrone
         private GameObject _visualRoot;
         private readonly Transform[] _props = new Transform[4];
         private MeshRenderer[] _visualRenderers;
+        private GameObject _motorAudioGo;
         private AudioSource _motorAudio;
+        private AudioLowPassFilter _motorLowPass;
         private AudioClip _motorClip;
         private AudioSource _windAudio;
         private AudioClip _windClip;
@@ -134,7 +139,7 @@ namespace FpvDrone
         {
             _batterySagFactor = Mathf.Clamp(batterySagFactor, 0.80f, 1.0f);
             float maxThrustNow = Mathf.Max(1f, Preset.MaxThrustNewtons * _batterySagFactor);
-            float requiredRatio = Mathf.Clamp((CurrentMassKg * Gravity) / maxThrustNow, 0.02f, 0.95f);
+            float requiredRatio = Mathf.Clamp((CurrentMassKg * EffectiveGravity) / maxThrustNow, 0.02f, 0.95f);
 
             // Invert quadratic thrust curve: ratio = lin*u_eff + (1 - lin)*u_eff^2
             const float a = 1f - ThrustLinearity;
@@ -201,16 +206,16 @@ namespace FpvDrone
             // Compute body-frame felt acceleration for contact-wire flex & vibration
             Vector3 worldAccel = (Velocity - _prevVelocity) / Mathf.Max(0.001f, clampedDt);
             _prevVelocity = Velocity;
-            Vector3 localAccel = Quaternion.Inverse(Rotation) * (worldAccel - Vector3.down * Gravity);
+            Vector3 localAccel = Quaternion.Inverse(Rotation) * (worldAccel - Vector3.down * EffectiveGravity);
             CurrentAccelLocal = Vector3.Lerp(CurrentAccelLocal, localAccel, 1f - Mathf.Exp(-14f * clampedDt));
 
-            float effThrottle = holdHoverForMenu ? NaturalHoverThrottle : input.Throttle;
-            MotorVibrationLevel = Mathf.Lerp(0.15f, 1.0f, Mathf.Clamp01(effThrottle * 0.85f + SpeedMps / 45f));
+            float effRpm = Mathf.Clamp01((_motorRpmNorm - IdleThrottle) / (1f - IdleThrottle));
+            MotorVibrationLevel = Mathf.Lerp(0.12f, 1.0f, Mathf.Clamp01(effRpm * 0.85f + SpeedMps / 45f));
 
             DroneRoot.transform.SetPositionAndRotation(Position, Rotation);
             UpdateEulerReadout();
             UpdateCameraTransform(clampedDt);
-            UpdateVisualsAndAudio(clampedDt, effThrottle);
+            UpdateVisualsAndAudio(clampedDt, effRpm);
 
             _altSampleTimer -= clampedDt;
             if (_altSampleTimer <= 0f)
@@ -303,9 +308,14 @@ namespace FpvDrone
                 desiredOmegaRad = new Vector3(pitchRateRad, yawRateRad, rollRateRad);
             }
 
-            // Inner angular rate loop (exact exponential integration -> unconditionally stable)
-            float rateAlpha = 1f - Mathf.Exp(-kRate * dt);
-            _omegaRad += (desiredOmegaRad - _omegaRad) * rateAlpha;
+            // Anisotropic per-axis rotational rate loop with realistic motor torque saturation (sluggish yaw, payload pitch inertia)
+            float axPitch = 1f - Mathf.Exp(-kRate * Preset.PitchRateScale * dt);
+            float axYaw = 1f - Mathf.Exp(-kRate * Preset.YawRateScale * dt);
+            float axRoll = 1f - Mathf.Exp(-kRate * dt);
+            float maxStep = Preset.MaxAngularAccelRad * dt;
+            _omegaRad.x += Mathf.Clamp((desiredOmegaRad.x - _omegaRad.x) * axPitch, -maxStep, maxStep);
+            _omegaRad.y += Mathf.Clamp((desiredOmegaRad.y - _omegaRad.y) * axYaw, -maxStep * 0.65f, maxStep * 0.65f);
+            _omegaRad.z += Mathf.Clamp((desiredOmegaRad.z - _omegaRad.z) * axRoll, -maxStep, maxStep);
 
             // Body-frame local air velocity for aerodynamics, blade-flapping, and propwash
             Vector3 localVel = Quaternion.Inverse(Rotation) * Velocity;
@@ -359,21 +369,25 @@ namespace FpvDrone
                 Rotation = Quaternion.Normalize(Rotation * Quaternion.AngleAxis(angleStep * Mathf.Rad2Deg, axis));
             }
 
-            // Thrust calculation (quadratic brushless curve + idle Airmode floor + battery sag droop)
+            // Thrust calculation (BLDC motor spool inertia + nonlinear prop curve + axial inflow unloading + battery sag)
+            float effGravity = EffectiveGravity;
             Vector3 droneUp = Rotation * Vector3.up;
             Vector3 thrustAccel;
 
             if (_motorsKilled)
             {
                 // Motors dead after fatal AA hit -> tumble under gravity with minimal dying prop sputter
+                _motorRpmNorm = Mathf.MoveTowards(_motorRpmNorm, 0f, dt * 2.5f);
                 thrustAccel = droneUp * 1.2f;
             }
             else if (holdHoverForMenu)
             {
                 float upY = Mathf.Max(0.45f, droneUp.y);
-                float neededVertical = Gravity - Velocity.y * 5.0f;
+                float neededVertical = effGravity - Velocity.y * 5.0f;
                 float maxAccel = (Preset.MaxThrustNewtons * _batterySagFactor) / CurrentMassKg;
                 float thrustMag = Mathf.Clamp(neededVertical / upY, 2f, maxAccel);
+                float hoverRpm = Mathf.Sqrt(Mathf.Clamp01(thrustMag / Mathf.Max(1f, maxAccel)));
+                _motorRpmNorm += (hoverRpm - _motorRpmNorm) * (1f - Mathf.Exp(-dt / Mathf.Max(0.02f, Preset.MotorSpoolTau)));
                 thrustAccel = droneUp * thrustMag - new Vector3(Velocity.x, 0f, Velocity.z) * 2.5f;
             }
             else
@@ -383,42 +397,53 @@ namespace FpvDrone
 
                 if (Mode == FlightMode.Angle && kbOrCentered)
                 {
-                    // Precision hover assist for KB or spring-centered gamepad in Angle mode
+                    // Precision hover assist for KB or spring-centered gamepad in Angle mode (with preserved vertical weight)
                     float refHover = input.UsingHidThisFrame ? 0.5f : NaturalHoverThrottle;
                     float thrDelta = throttle - refHover;
                     float upY = Mathf.Max(0.35f, droneUp.y);
                     float maxAccel = maxThrustN / CurrentMassKg;
+                    float thrustMag;
 
                     if (Mathf.Abs(thrDelta) < 0.04f)
                     {
-                        float neededVertical = Gravity - Velocity.y * 4.5f;
-                        float thrustMag = Mathf.Clamp(neededVertical / upY, 1.5f, maxAccel);
-                        thrustAccel = droneUp * thrustMag;
+                        float neededVertical = effGravity - Velocity.y * 2.8f;
+                        thrustMag = Mathf.Clamp(neededVertical / upY, 1.0f, maxAccel);
                     }
                     else
                     {
                         float targetClimb = thrDelta > 0f
-                            ? ((thrDelta - 0.04f) / Mathf.Max(0.1f, 1f - refHover - 0.04f)) * 16f
-                            : ((thrDelta + 0.04f) / Mathf.Max(0.1f, refHover - 0.04f)) * 14f;
-                        float verticalAccel = Gravity + (targetClimb - Velocity.y) * 3.8f;
-                        float thrustMag = Mathf.Clamp(verticalAccel / upY, 0.5f, maxAccel);
-                        thrustAccel = droneUp * thrustMag;
+                            ? ((thrDelta - 0.04f) / Mathf.Max(0.1f, 1f - refHover - 0.04f)) * 18f
+                            : ((thrDelta + 0.04f) / Mathf.Max(0.1f, refHover - 0.04f)) * 16f;
+                        float verticalAccel = effGravity + (targetClimb - Velocity.y) * 2.4f;
+                        thrustMag = Mathf.Clamp(verticalAccel / upY, 0.5f, maxAccel);
                     }
+
+                    float estRpm = Mathf.Sqrt(Mathf.Clamp01(thrustMag / Mathf.Max(1f, maxAccel)));
+                    float tauA = estRpm >= _motorRpmNorm ? Mathf.Max(0.015f, Preset.MotorSpoolTau) : Mathf.Max(0.020f, Preset.MotorSpoolTau * 1.25f);
+                    _motorRpmNorm += (estRpm - _motorRpmNorm) * (1f - Mathf.Exp(-dt / tauA));
+                    thrustAccel = droneUp * thrustMag;
                 }
                 else
                 {
-                    // Authentic direct quadratic brushless thrust curve!
-                    // For KB Horizon mode when neutral (throttle == NaturalHoverThrottle), this naturally produces exact 1g hover!
-                    float uEff = Mathf.Lerp(IdleThrottle, 1f, throttle);
-                    float thrustRatio = ThrustLinearity * uEff + (1f - ThrustLinearity) * uEff * uEff;
-                    float thrustForceN = maxThrustN * thrustRatio;
-                    float thrustAccelMag = thrustForceN / CurrentMassKg;
+                    // Authentic Velocidrone/Liftoff BLDC motor spool + nonlinear prop thrust + axial inflow unloading!
+                    float targetRpm = Mathf.Lerp(IdleThrottle, 1f, throttle);
+                    float tau = targetRpm >= _motorRpmNorm
+                        ? Mathf.Max(0.015f, Preset.MotorSpoolTau)
+                        : Mathf.Max(0.020f, Preset.MotorSpoolTau * 1.25f);
+                    _motorRpmNorm += (targetRpm - _motorRpmNorm) * (1f - Mathf.Exp(-dt / tau));
 
-                    // Subtle vertical velocity damping in KB Horizon when at neutral throttle so hover stays rock-steady
-                    if (!input.UsingHidThisFrame && Mode == FlightMode.Horizon && Mathf.Abs(throttle - NaturalHoverThrottle) < 0.01f && droneUp.y > 0.75f)
+                    float thrustRatio = ThrustLinearity * _motorRpmNorm + (1f - ThrustLinearity) * _motorRpmNorm * _motorRpmNorm;
+
+                    // Axial inflow unloading caps full-throttle top speed naturally while giving +18% prop bite on dive pull-outs!
+                    float pitchSpeed = Mathf.Max(12f, Preset.PropPitchSpeedMps) * Mathf.Max(0.25f, _motorRpmNorm);
+                    float inflowFactor = Mathf.Clamp(1f - 0.62f * (localVel.y / pitchSpeed), 0.25f, 1.18f);
+                    float thrustAccelMag = (maxThrustN * thrustRatio * inflowFactor) / CurrentMassKg;
+
+                    // Tightened KB Horizon neutral-throttle hover hold (only kicks in when nearly level & slow so dives keep full weight!)
+                    if (!input.UsingHidThisFrame && Mode == FlightMode.Horizon && Mathf.Abs(throttle - NaturalHoverThrottle) < 0.01f && droneUp.y > 0.93f && Mathf.Abs(Velocity.y) < 3.0f)
                     {
-                        float holdComp = Mathf.Clamp((Gravity / Mathf.Max(0.5f, droneUp.y)) - Velocity.y * 2.2f, 0.5f, maxThrustN / CurrentMassKg);
-                        thrustAccelMag = Mathf.Lerp(thrustAccelMag, holdComp, 0.65f);
+                        float holdComp = Mathf.Clamp((effGravity / Mathf.Max(0.5f, droneUp.y)) - Velocity.y * 1.2f, 0.5f, maxThrustN / CurrentMassKg);
+                        thrustAccelMag = Mathf.Lerp(thrustAccelMag, holdComp, 0.35f);
                     }
 
                     thrustAccel = droneUp * thrustAccelMag;
@@ -431,20 +456,20 @@ namespace FpvDrone
                 }
             }
 
-            // Anisotropic rotor drag + quadratic frame drag in body frame
+            // True Newtonian mass-scaled aerodynamic drag (a = F_d / m -> heavy warhead sleds & 5" quads carry authentic momentum!)
             Vector3 bodyDragLocal = new Vector3(
                 -(Preset.RotorDragXY * localVel.x + Preset.QuadDragXY * Mathf.Abs(localVel.x) * localVel.x),
                 -(Preset.RotorDragZ * localVel.y + Preset.QuadDragZ * Mathf.Abs(localVel.y) * localVel.y),
                 -(Preset.RotorDragXY * localVel.z + Preset.QuadDragXY * Mathf.Abs(localVel.z) * localVel.z));
-            Vector3 dragAccelWorld = Rotation * (bodyDragLocal / Mathf.Max(0.35f, Mathf.Sqrt(CurrentMassKg)));
+            Vector3 dragAccelWorld = Rotation * (bodyDragLocal / Mathf.Max(0.15f, CurrentMassKg));
 
-            Vector3 totalAccel = thrustAccel + Vector3.down * Gravity + dragAccelWorld;
+            Vector3 totalAccel = thrustAccel + Vector3.down * effGravity + dragAccelWorld;
             Velocity += totalAccel * dt;
 
-            // Cap extreme terminal velocity (~200 km/h max)
-            if (Velocity.sqrMagnitude > 55f * 55f)
+            // Cap extreme terminal velocity (~223 km/h max)
+            if (Velocity.sqrMagnitude > 62f * 62f)
             {
-                Velocity = Velocity.normalized * 55f;
+                Velocity = Velocity.normalized * 62f;
             }
 
             // =========================================================================
@@ -856,8 +881,11 @@ namespace FpvDrone
                 const int samples = sampleRate;
                 float[] data = new float[samples];
 
-                float[] freqs = { 184f, 191f, 197f, 203f };
+                // Deeper, warm BLDC fundamentals with softened upper harmonics (eliminates piercing >2kHz fan whine)
+                float[] freqs = { 148f, 153f, 159f, 164f };
                 uint rng = 0x51A7F00D;
+                float lpNoise1 = 0f;
+                float lpNoise2 = 0f;
 
                 for (int i = 0; i < samples; i++)
                 {
@@ -866,15 +894,16 @@ namespace FpvDrone
                     for (int m = 0; m < freqs.Length; m++)
                     {
                         float w = 2f * Mathf.PI * freqs[m] * t;
-                        sum += 0.45f * Mathf.Sin(w)
-                             + 0.30f * Mathf.Sin(2f * w + m * 0.7f)
-                             + 0.18f * Mathf.Sin(3f * w + m * 1.3f)
-                             + 0.07f * Mathf.Sin(5f * w);
+                        sum += 0.58f * Mathf.Sin(w)
+                             + 0.24f * Mathf.Sin(2f * w + m * 0.7f)
+                             + 0.07f * Mathf.Sin(3f * w + m * 1.3f);
                     }
 
                     rng = rng * 1664525u + 1013904223u;
                     float noise = ((rng >> 9) / (float)(1 << 23)) * 2f - 1f;
-                    data[i] = Mathf.Clamp((sum * 0.22f) + (noise * 0.045f), -0.9f, 0.9f);
+                    lpNoise1 += (noise - lpNoise1) * 0.06f;
+                    lpNoise2 += (lpNoise1 - lpNoise2) * 0.06f;
+                    data[i] = Mathf.Clamp((sum * 0.14f) + (lpNoise2 * 0.020f), -0.8f, 0.8f);
                 }
 
                 _motorClip = AudioClip.Create("FpvMotorBuzz", samples, 1, sampleRate, false);
@@ -883,7 +912,14 @@ namespace FpvDrone
 
                 _motorClip.SetData(data, 0);
 
-                _motorAudio = DroneRoot.AddComponent<AudioSource>();
+                // Dedicated child GameObject so AudioLowPassFilter smooths ONLY the motor hum (never ESC beeps/bullet snaps!)
+                _motorAudioGo = new GameObject("MotorAudio");
+                _motorAudioGo.transform.SetParent(DroneRoot.transform, false);
+                _motorAudio = _motorAudioGo.AddComponent<AudioSource>();
+                _motorLowPass = _motorAudioGo.AddComponent<AudioLowPassFilter>();
+                _motorLowPass.cutoffFrequency = 950f;
+                _motorLowPass.lowpassResonanceQ = 1.0f;
+
                 _motorAudio.clip = _motorClip;
                 _motorAudio.loop = true;
                 _motorAudio.playOnAwake = false;
@@ -891,8 +927,8 @@ namespace FpvDrone
                 _motorAudio.minDistance = 2f;
                 _motorAudio.maxDistance = 85f;
                 _motorAudio.rolloffMode = AudioRolloffMode.Logarithmic;
-                _motorAudio.volume = 0.12f;
-                _motorAudio.pitch = 0.85f * Preset.MotorPitchMult;
+                _motorAudio.volume = 0.05f * Mathf.Clamp01(FpvConfig.MotorAudioVolume.Value);
+                _motorAudio.pitch = 0.78f * Preset.MotorPitchMult;
                 _motorAudio.Play();
             }
             catch (Exception ex)
@@ -904,10 +940,11 @@ namespace FpvDrone
                     _motorClip = null;
                 }
                 _motorAudio = null;
+                _motorLowPass = null;
             }
         }
 
-        private void UpdateVisualsAndAudio(float dt, float throttle)
+        private void UpdateVisualsAndAudio(float dt, float rpmDrive)
         {
             bool showMesh = _bellyBlend < 0.25f;
             if (_visualRenderers != null)
@@ -919,7 +956,7 @@ namespace FpvDrone
                 }
             }
 
-            float spinSpeed = (1400f + throttle * 3200f) * dt;
+            float spinSpeed = (1400f + rpmDrive * 3200f) * dt;
             for (int i = 0; i < 4; i++)
             {
                 if (_props[i] != null)
@@ -929,37 +966,47 @@ namespace FpvDrone
                 }
             }
 
+            float volScale = Mathf.Clamp01(FpvConfig.MotorAudioVolume.Value);
+
             if (_motorAudio != null)
             {
-                float speedFactor = Mathf.Clamp01(SpeedMps / 35f);
-                float basePitch = Mathf.Lerp(0.70f, 2.05f, Mathf.Clamp01(throttle * 0.82f + speedFactor * 0.25f));
-                if (_motorsKilled)
-                {
-                    basePitch = 0.35f;
-                }
-                else if (_propDamaged)
+                float speedFactor = Mathf.Clamp01(SpeedMps / 40f);
+                float basePitch = _motorsKilled
+                    ? 0.35f
+                    : Mathf.Lerp(0.68f, 1.80f, Mathf.Clamp01(rpmDrive * 0.85f + speedFactor * 0.18f));
+                if (!_motorsKilled && _propDamaged)
                 {
                     // Audible damaged-blade buzz flutter
                     basePitch *= 1f + Mathf.Sin(Time.unscaledTime * 34f) * 0.09f;
                 }
-                float targetPitch = Mathf.Clamp(basePitch * Preset.MotorPitchMult, 0.35f, 3.0f);
-                float targetVol = _motorsKilled
-                    ? 0.04f
-                    : Mathf.Lerp(0.07f, 0.22f, Mathf.Clamp01(throttle * 0.75f + speedFactor * 0.25f));
-                _motorAudio.pitch = Mathf.Lerp(_motorAudio.pitch, targetPitch, 1f - Mathf.Exp(-10f * dt));
+                float targetPitch = Mathf.Clamp(basePitch * Preset.MotorPitchMult, 0.35f, 2.45f);
+                float baseMotorVol = _motorsKilled
+                    ? 0.025f
+                    : Mathf.Lerp(0.055f, 0.165f, Mathf.Clamp01(rpmDrive * 0.75f + speedFactor * 0.25f));
+                float targetVol = baseMotorVol * volScale;
+
+                _motorAudio.pitch = Mathf.Lerp(_motorAudio.pitch, targetPitch, 1f - Mathf.Exp(-12f * dt));
                 _motorAudio.volume = Mathf.Lerp(_motorAudio.volume, targetVol, 1f - Mathf.Exp(-8f * dt));
                 _motorAudio.spatialBlend = FpvConfig.OperatorEarsOnDrone.Value ? 0.2f : 0.85f;
+
+                if (_motorLowPass != null)
+                {
+                    float targetCutoff = _motorsKilled
+                        ? 500f
+                        : Mathf.Lerp(650f, 1850f, Mathf.Clamp01(rpmDrive * 0.75f + speedFactor * 0.25f));
+                    _motorLowPass.cutoffFrequency = Mathf.Lerp(_motorLowPass.cutoffFrequency, targetCutoff, 1f - Mathf.Exp(-10f * dt));
+                }
             }
 
             if (_windAudio != null)
             {
                 if (FpvConfig.EnableWindAndImmersionAudio.Value)
                 {
-                    float speedNorm = Mathf.Clamp01((SpeedMps - 6f) / 30f);
-                    float windTargetVol = Mathf.Clamp01(speedNorm * speedNorm * 0.26f + _vrsIntensity * 0.22f);
-                    float windTargetPitch = Mathf.Lerp(0.65f, 1.55f, speedNorm) - _vrsIntensity * 0.22f;
+                    float speedNorm = Mathf.Clamp01((SpeedMps - 10f) / 34f);
+                    float windTargetVol = Mathf.Clamp01(speedNorm * speedNorm * 0.11f + _vrsIntensity * 0.10f) * volScale;
+                    float windTargetPitch = Mathf.Lerp(0.60f, 1.35f, speedNorm) - _vrsIntensity * 0.20f;
                     _windAudio.volume = Mathf.Lerp(_windAudio.volume, windTargetVol, 1f - Mathf.Exp(-7f * dt));
-                    _windAudio.pitch = Mathf.Lerp(_windAudio.pitch, Mathf.Clamp(windTargetPitch, 0.4f, 2.0f), 1f - Mathf.Exp(-7f * dt));
+                    _windAudio.pitch = Mathf.Lerp(_windAudio.pitch, Mathf.Clamp(windTargetPitch, 0.4f, 1.85f), 1f - Mathf.Exp(-7f * dt));
                 }
                 else
                 {
@@ -979,14 +1026,14 @@ namespace FpvDrone
                 float lp1 = 0f;
                 float lp2 = 0f;
 
-                // Pinkish aerodynamic rush noise (2-stage low-pass filtered white noise)
+                // Soft deep slipstream air-rush (heavy low-pass to prevent harsh fan roar)
                 for (int i = 0; i < samples; i++)
                 {
                     rng = rng * 1664525u + 1013904223u;
                     float w = ((rng >> 9) / (float)(1 << 23)) * 2f - 1f;
-                    lp1 += (w - lp1) * 0.16f;
-                    lp2 += (lp1 - lp2) * 0.08f;
-                    data[i] = Mathf.Clamp((lp1 * 0.55f + lp2 * 0.85f), -0.9f, 0.9f);
+                    lp1 += (w - lp1) * 0.09f;
+                    lp2 += (lp1 - lp2) * 0.05f;
+                    data[i] = Mathf.Clamp((lp1 * 0.30f + lp2 * 0.65f), -0.8f, 0.8f);
                 }
 
                 _windClip = AudioClip.Create("FpvWindRush", samples, 1, sampleRate, false);
@@ -1127,11 +1174,12 @@ namespace FpvDrone
                 }
             }
 
+            _motorRpmNorm = Mathf.Lerp(IdleThrottle, NaturalHoverThrottle * 0.65f, Mathf.Clamp01(spoolNorm));
             if (_motorAudio != null)
             {
                 _motorAudio.spatialBlend = 0.75f;
                 _motorAudio.pitch = Mathf.Lerp(0.35f, 0.72f * Preset.MotorPitchMult, Mathf.Clamp01(spoolNorm));
-                _motorAudio.volume = Mathf.Lerp(0.0f, 0.09f, Mathf.Clamp01(spoolNorm));
+                _motorAudio.volume = Mathf.Lerp(0.0f, 0.075f, Mathf.Clamp01(spoolNorm)) * Mathf.Clamp01(FpvConfig.MotorAudioVolume.Value);
             }
             if (_windAudio != null)
             {
@@ -1347,6 +1395,8 @@ namespace FpvDrone
                     _motorAudio.clip = null;
                     _motorAudio = null;
                 }
+                _motorLowPass = null;
+                _motorAudioGo = null;
                 if (_windAudio != null)
                 {
                     _windAudio.Stop();

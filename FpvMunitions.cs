@@ -123,6 +123,9 @@ namespace FpvDrone
                     throwWeap,
                     Vector3.zero,
                     false);
+
+                // Alert nearby surviving bots to the blast crater (without ever revealing the hidden PMC!)
+                FpvBotAntiAir.NotifyBlastCrater(pos, 65f);
             }
             catch (Exception ex)
             {

@@ -8,7 +8,7 @@ namespace FpvDrone
     {
         public const string PluginGuid = "com.emu.fpvdrone";
         public const string PluginName = "FpvDrone";
-        public const string PluginVersion = "2.3.1";
+        public const string PluginVersion = "2.7.0";
 
         internal static Plugin Instance { get; private set; }
         internal static ManualLogSource Log { get; private set; }

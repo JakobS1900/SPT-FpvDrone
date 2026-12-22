@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Comfort.Common;
 using EFT;
 using UnityEngine;
+using UnityEngine.AI;
 
 namespace FpvDrone
 {
@@ -30,6 +31,8 @@ namespace FpvDrone
             public float NextBallisticCheckAt;
             public bool TriggerHeld;
             public bool SeenLastScan;
+            public bool PrefersScatter;
+            public float NextScatterMoveAt;
             public Vector3 AimJitter;
         }
 
@@ -212,6 +215,8 @@ namespace FpvDrone
                         FirstSeenAt = hasLos ? now : -1f,
                         NextVoiceAt = now + UnityEngine.Random.Range(0.15f, 0.9f),
                         NextBurstAt = now + UnityEngine.Random.Range(0.65f, 1.25f),
+                        PrefersScatter = ShouldBotScatterFromDrone(bot),
+                        NextScatterMoveAt = now + UnityEngine.Random.Range(0.15f, 0.45f),
                         AimJitter = UnityEngine.Random.insideUnitSphere * 0.75f
                     };
                     _states[bot.Id] = st;
@@ -233,28 +238,55 @@ namespace FpvDrone
                     st.FirstSeenAt = -1f;
                 }
 
-                // Look up toward the buzzing sound / visible drone
-                try
-                {
-                    bot.Steering?.LookToPoint(dronePos, hasLos ? 320f : 200f);
-                }
-                catch { }
+                // Human scatter reaction for cautious/normal bots: shout grenade/scatter & sprint laterally into cover!
+                bool shouldScatterNow = FpvConfig.BotScatterOnDroneEnabled.Value
+                    && st.PrefersScatter
+                    && sqrDist <= (hearRange * 0.85f) * (hearRange * 0.85f);
 
-                // Alert Russian voiceline when spotting or hearing the drone overhead
-                if (now >= st.NextVoiceAt)
+                if (shouldScatterNow && now >= st.NextScatterMoveAt)
                 {
-                    st.NextVoiceAt = now + UnityEngine.Random.Range(9.0f, 16.0f);
+                    st.NextScatterMoveAt = now + UnityEngine.Random.Range(2.2f, 3.8f);
+                    TryScatterBotToCover(bot, dronePos);
+                    if (now >= st.NextVoiceAt)
+                    {
+                        st.NextVoiceAt = now + UnityEngine.Random.Range(7.0f, 13.0f);
+                        try
+                        {
+                            EPhraseTrigger panic = UnityEngine.Random.value < 0.55f
+                                ? EPhraseTrigger.OnEnemyGrenade
+                                : EPhraseTrigger.GetBack;
+                            bot.BotTalk?.TrySay(panic, false);
+                        }
+                        catch { }
+                    }
+                }
+                else
+                {
+                    // Look up toward the buzzing sound / visible drone
                     try
                     {
-                        EPhraseTrigger phrase = hasLos
-                            ? (UnityEngine.Random.value < 0.5f ? EPhraseTrigger.Look : EPhraseTrigger.OnFirstContact)
-                            : EPhraseTrigger.NoisePhrase;
-                        bot.BotTalk?.TrySay(phrase, false);
+                        bot.Steering?.LookToPoint(dronePos, hasLos ? 320f : 200f);
                     }
                     catch { }
+
+                    // Alert voiceline when spotting or hearing the drone overhead
+                    if (now >= st.NextVoiceAt)
+                    {
+                        st.NextVoiceAt = now + UnityEngine.Random.Range(9.0f, 16.0f);
+                        try
+                        {
+                            EPhraseTrigger phrase = hasLos
+                                ? (UnityEngine.Random.value < 0.5f ? EPhraseTrigger.Look : EPhraseTrigger.OnFirstContact)
+                                : EPhraseTrigger.NoisePhrase;
+                            bot.BotTalk?.TrySay(phrase, false);
+                        }
+                        catch { }
+                    }
                 }
 
-                if (st.SeenLastScan && CanBotFireWeapon(bot))
+                // Scatter-profile bots only shoot AA if the drone gets right on top of them (<16m); bold bots engage across full shootRange
+                bool allowAaFire = st.SeenLastScan && CanBotFireWeapon(bot) && (!shouldScatterNow || sqrDist <= 16f * 16f);
+                if (allowAaFire)
                 {
                     _shooterCandidates.Add(st);
                 }
@@ -441,6 +473,136 @@ namespace FpvDrone
             }
             catch { }
             return bot.Position + new Vector3(0f, 1.55f, 0f);
+        }
+
+        /// <summary>
+        /// Alerts surviving nearby bots to a drone detonation crater so they turn, shout,
+        /// scatter if very close, or cautiously investigate the blast site without revealing the PMC.
+        /// </summary>
+        public static void NotifyBlastCrater(Vector3 craterPos, float radiusMeters = 65f)
+        {
+            if (!FpvConfig.CraterInvestigationEnabled.Value)
+                return;
+
+            try
+            {
+                IBotGame botGame = Singleton<IBotGame>.Instantiated ? Singleton<IBotGame>.Instance : null;
+                BotsController bc = botGame?.BotsController;
+                if (bc?.Bots?.BotOwners == null)
+                    return;
+
+                float radiusSqr = radiusMeters * radiusMeters;
+                int alerted = 0;
+
+                foreach (BotOwner bot in bc.Bots.BotOwners)
+                {
+                    if (bot == null || bot.IsDead || bot.BotState != EBotState.Active)
+                        continue;
+                    if (IsBotBusyWithHumanCqb(bot))
+                        continue;
+
+                    Vector3 delta = bot.Position - craterPos;
+                    float sqrDist = delta.sqrMagnitude;
+                    if (sqrDist > radiusSqr || sqrDist < 1.5f)
+                        continue;
+
+                    alerted++;
+                    if (alerted > 10)
+                        break;
+
+                    try
+                    {
+                        bot.Steering?.LookToPoint(craterPos, 300f);
+                        EPhraseTrigger trig = sqrDist < 24f * 24f
+                            ? EPhraseTrigger.OnEnemyGrenade
+                            : EPhraseTrigger.NoisePhrase;
+                        bot.BotTalk?.TrySay(trig, false);
+
+                        if (sqrDist < 18f * 18f)
+                        {
+                            // Very close survivors scramble away from the blast crater into cover
+                            TryScatterBotToCover(bot, craterPos);
+                        }
+                        else if (sqrDist <= 58f * 58f && UnityEngine.Random.value < 0.55f)
+                        {
+                            // Mid-range squads cautiously move toward a perimeter vantage ~10-16m from crater
+                            Vector3 flatDir = new Vector3(delta.x, 0f, delta.z);
+                            if (flatDir.sqrMagnitude > 0.1f)
+                            {
+                                flatDir.Normalize();
+                                Vector3 side = Vector3.Cross(Vector3.up, flatDir) * UnityEngine.Random.Range(-6f, 6f);
+                                Vector3 approach = craterPos + flatDir * UnityEngine.Random.Range(10f, 16f) + side;
+                                if (NavMesh.SamplePosition(approach, out NavMeshHit navHit, 6f, NavMesh.AllAreas))
+                                {
+                                    bot.GoToPoint(navHit.position, true, -1f, false, true, true, false);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static bool ShouldBotScatterFromDrone(BotOwner bot)
+        {
+            if (bot == null)
+                return false;
+
+            try
+            {
+                WildSpawnType role = bot.Profile?.Info?.Settings?.Role ?? WildSpawnType.assault;
+                // Bosses, followers, raiders, rogues, cultists & elite faction squads hold ground and shoot AA
+                if (role == WildSpawnType.pmcBot || role == WildSpawnType.exUsec || role == WildSpawnType.bossKnight
+                    || role == WildSpawnType.followerBigPipe || role == WildSpawnType.followerBirdEye
+                    || role == WildSpawnType.bossKilla || role == WildSpawnType.bossTagilla
+                    || role == WildSpawnType.bossBully || role == WildSpawnType.bossKojaniy
+                    || role == WildSpawnType.bossGluhar || role == WildSpawnType.bossSanitar
+                    || role == WildSpawnType.bossZryachiy || role == WildSpawnType.bossBoar
+                    || role == WildSpawnType.bossKolontay || role == WildSpawnType.bossPartisan)
+                {
+                    return false;
+                }
+
+                // Deterministic per-bot personality split: ~58% of Scavs and ~42% of PMCs break for cover first
+                bool isPmc = role == WildSpawnType.pmcUSEC || role == WildSpawnType.pmcBEAR;
+                int hash = Math.Abs(bot.Id * 2654435761.GetHashCode());
+                float roll = (hash % 100) / 100f;
+                return isPmc ? (roll < 0.42f) : (roll < 0.58f);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void TryScatterBotToCover(BotOwner bot, Vector3 threatPos)
+        {
+            if (bot == null)
+                return;
+
+            try
+            {
+                Vector3 away = bot.Position - threatPos;
+                away.y = 0f;
+                if (away.sqrMagnitude < 0.25f)
+                    away = UnityEngine.Random.insideUnitSphere;
+                away.y = 0f;
+                away.Normalize();
+
+                // Add lateral break angle so bots zig-zag out of the dive vector instead of running straight away
+                float angle = (bot.Id % 2 == 0 ? 1f : -1f) * UnityEngine.Random.Range(32f, 72f);
+                Vector3 escapeDir = Quaternion.Euler(0f, angle, 0f) * away;
+                Vector3 candidate = bot.Position + escapeDir * UnityEngine.Random.Range(8.5f, 14.5f);
+
+                if (NavMesh.SamplePosition(candidate, out NavMeshHit hit, 5.5f, NavMesh.AllAreas))
+                {
+                    bot.GoToPoint(hit.position, true, -1f, false, true, true, false);
+                    bot.Mover?.Sprint(true);
+                }
+            }
+            catch { }
         }
 
         private static Vector3 GetBotMuzzlePos(BotOwner bot)

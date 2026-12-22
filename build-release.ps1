@@ -24,6 +24,7 @@ New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
 
 Copy-Item $dllPath (Join-Path $pluginDir "FpvDrone.dll") -Force
 Copy-Item (Join-Path $PSScriptRoot "LICENSE") (Join-Path $pluginDir "LICENSE.txt") -Force
+Copy-Item (Join-Path $PSScriptRoot "README.md") (Join-Path $pluginDir "README.md") -Force
 
 $zipName = "SPT-FpvDrone-v$version.zip"
 $zipPath = Join-Path $distDir $zipName

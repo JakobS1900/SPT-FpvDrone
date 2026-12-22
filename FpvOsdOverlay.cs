@@ -201,6 +201,23 @@ namespace FpvDrone
         {
             public bool IsFlying;
             public bool IsStaticFade;
+            public bool IsUavBda;
+            public bool UavBdaInCutFlash;
+            public float UavBdaElapsed;
+            public float UavBdaDuration;
+            public float UavBdaSlantRange;
+            public float UavBdaAltMeters;
+            public float UavBdaZoomFactor;
+            public float UavBdaHeadingDeg;
+            public int UavBdaTargetX;
+            public int UavBdaTargetZ;
+            public int UavBdaConfirmedKills;
+            public int UavBdaTargetsInZone;
+            public bool HasReconPing;
+            public Vector2 ReconPingScreenPos;
+            public float ReconPingDistance;
+            public float ReconPingRemaining;
+            public bool ReconPingIsHostile;
             public bool StaticFadeIsDetonation;
             public bool StaticFadeIsShotDown;
             public float StaticFadeElapsed;
@@ -278,49 +295,63 @@ namespace FpvDrone
 
             if (snap.IsFlying)
             {
-                // Fallback IMGUI imaging tint ONLY if native EFT ThermalVision/NightVision was null
-                if (snap.IsBellyCam && snap.ImagingUsingFallback && !snap.IsStaticFade)
+                // Recon UAV BDA Kill-Cam Mode (clean military spotter EO/IR gimbal overlay!)
+                if (snap.IsUavBda)
                 {
-                    DrawFallbackImagingOverlay(w, h, snap.ImagingMode);
+                    DrawUavBdaHud(w, h, in snap);
                 }
-
-                // Bent copper kamikaze contact wires ("whiskers") in nose FPV view
-                if (FpvConfig.ShowContactWires.Value && snap.HasContactWires && snap.KamikazeArmed && !snap.IsBellyCam && !snap.IsStaticFade)
+                else
                 {
-                    DrawContactWires(w, h, in snap);
-                }
-
-                // 5.8 GHz analog VTX effects (vignette, scanlines, snow, sync-tear hum bars, chroma flicker, detonation flash)
-                if (FpvConfig.ShowAnalogStatic.Value)
-                {
-                    DrawAnalogVtxEffects(w, h, in snap);
-                }
-                else if (FpvConfig.ShowGogglesVignette.Value && !snap.IsBellyCam)
-                {
-                    Color prev = GUI.color;
-                    GUI.color = new Color(1f, 1f, 1f, 0.72f);
-                    GUI.DrawTexture(new Rect(0f, 0f, w, h), _vignetteTex);
-                    GUI.color = prev;
-                }
-
-                if (snap.IsStaticFade)
-                {
-                    if (!snap.StaticFadeIsDetonation || snap.StaticFadeElapsed > 0.055f)
+                    // Fallback IMGUI imaging tint ONLY if native EFT ThermalVision/NightVision was null
+                    if (snap.IsBellyCam && snap.ImagingUsingFallback && !snap.IsStaticFade)
                     {
-                        DrawSignalLostBanner(w, h, snap.StaticFadeIsDetonation, snap.StaticFadeIsShotDown);
+                        DrawFallbackImagingOverlay(w, h, snap.ImagingMode);
+                    }
+
+                    // Bent copper kamikaze contact wires ("whiskers") in nose FPV view
+                    if (FpvConfig.ShowContactWires.Value && snap.HasContactWires && snap.KamikazeArmed && !snap.IsBellyCam && !snap.IsStaticFade)
+                    {
+                        DrawContactWires(w, h, in snap);
+                    }
+
+                    // 5.8 GHz analog VTX effects (vignette, scanlines, snow, sync-tear hum bars, chroma flicker, detonation flash)
+                    if (FpvConfig.ShowAnalogStatic.Value)
+                    {
+                        DrawAnalogVtxEffects(w, h, in snap);
+                    }
+                    else if (FpvConfig.ShowGogglesVignette.Value && !snap.IsBellyCam)
+                    {
+                        Color prev = GUI.color;
+                        GUI.color = new Color(1f, 1f, 1f, 0.72f);
+                        GUI.DrawTexture(new Rect(0f, 0f, w, h), _vignetteTex);
+                        GUI.color = prev;
+                    }
+
+                    if (snap.IsStaticFade)
+                    {
+                        if (!snap.StaticFadeIsDetonation || snap.StaticFadeElapsed > 0.055f)
+                        {
+                            DrawSignalLostBanner(w, h, snap.StaticFadeIsDetonation, snap.StaticFadeIsShotDown);
+                        }
+                    }
+                    else if (FpvConfig.ShowBetaflightOsd.Value)
+                    {
+                        if (snap.IsBellyCam)
+                        {
+                            DrawBellyCamHud(w, h, in snap);
+                        }
+                        else
+                        {
+                            DrawBetaflightMax7456Osd(w, h, in snap);
+                        }
                     }
                 }
-                else if (FpvConfig.ShowBetaflightOsd.Value)
-                {
-                    if (snap.IsBellyCam)
-                    {
-                        DrawBellyCamHud(w, h, in snap);
-                    }
-                    else
-                    {
-                        DrawBetaflightMax7456Osd(w, h, in snap);
-                    }
-                }
+            }
+
+            // Tactical Drone Recon Ping marker (clean diegetic diamond + range, visible airborne & on-foot!)
+            if (snap.HasReconPing && !snap.IsStaticFade && !snap.UavBdaInCutFlash)
+            {
+                DrawReconPingMarker(w, h, in snap);
             }
 
             // Pre-launch kit preset toast OR in-flight ARM/DISARM/MODE status flash
@@ -947,6 +978,150 @@ namespace FpvDrone
             DrawOutlinedLabel(new Rect(w * 0.5f - 215f, h - 63f, 430f, 24f), _strBellyBay, _osdCenterStyle, hudCol);
 
             DrawOutlinedLabel(new Rect(24f, h - 26f, w - 48f, 22f), _strBottomKeys, _smallCenterStyle, new Color(hudCol.r, hudCol.g, hudCol.b, 0.78f));
+        }
+
+        private void DrawUavBdaHud(float w, float h, in TelemetrySnapshot snap)
+        {
+            Color prev = GUI.color;
+
+            // Brief 0.22s impact flash + analog static cut into overhead Recon UAV feed
+            if (snap.UavBdaInCutFlash)
+            {
+                float flashAlpha = Mathf.Clamp01(1f - snap.UavBdaElapsed / 0.10f);
+                if (flashAlpha > 0.01f)
+                {
+                    GUI.color = new Color(1f, 0.96f, 0.88f, flashAlpha * 0.85f);
+                    GUI.DrawTexture(new Rect(0f, 0f, w, h), _whiteTex);
+                }
+                float ox = UnityEngine.Random.value;
+                float oy = UnityEngine.Random.value;
+                GUI.color = new Color(1f, 1f, 1f, 0.78f);
+                GUI.DrawTextureWithTexCoords(new Rect(0f, 0f, w, h), _noiseTex, new Rect(ox, oy, w / 128f, h / 128f));
+                GUI.color = prev;
+                DrawOutlinedLabel(new Rect(w * 0.5f - 280f, h * 0.46f, 560f, 36f), "FPV IMPACT — LINKING RECON UAV BDA...", _osdAlertStyle, Color.white);
+                return;
+            }
+
+            if (snap.ImagingUsingFallback)
+            {
+                DrawFallbackImagingOverlay(w, h, snap.ImagingMode);
+            }
+
+            // Subtle EO/IR digital scanlines + light vignette
+            GUI.color = new Color(1f, 1f, 1f, 0.32f);
+            GUI.DrawTextureWithTexCoords(new Rect(0f, 0f, w, h), _scanlineTex, new Rect(0f, 0f, w * 0.5f, h * 0.5f));
+            GUI.color = new Color(1f, 1f, 1f, 0.35f);
+            GUI.DrawTexture(new Rect(0f, 0f, w, h), _vignetteTex);
+
+            Color hudCol = snap.ImagingMode == BellyCamImagingMode.Nvg
+                ? new Color(0.75f, 1.0f, 0.78f, 0.92f)
+                : new Color(0.94f, 0.96f, 0.94f, 0.92f);
+
+            // Center Recon Gimbal Reticle & Corner Tracking Brackets around impact crater
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            GUI.color = new Color(hudCol.r, hudCol.g, hudCol.b, 0.72f);
+
+            // Crosshair ticks with center gap
+            GUI.DrawTexture(new Rect(cx - 42f, cy - 1f, 28f, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(cx + 14f, cy - 1f, 28f, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(cx - 1f, cy - 42f, 2f, 28f), _whiteTex);
+            GUI.DrawTexture(new Rect(cx - 1f, cy + 14f, 2f, 28f), _whiteTex);
+
+            // Gimbal lock-box brackets
+            const float bw = 96f;
+            const float bh = 74f;
+            const float bl = 22f;
+            GUI.DrawTexture(new Rect(cx - bw, cy - bh, bl, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(cx - bw, cy - bh, 2f, bl), _whiteTex);
+            GUI.DrawTexture(new Rect(cx + bw - bl, cy - bh, bl, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(cx + bw - 2f, cy - bh, 2f, bl), _whiteTex);
+            GUI.DrawTexture(new Rect(cx - bw, cy + bh - 2f, bl, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(cx - bw, cy + bh - bl, 2f, bl), _whiteTex);
+            GUI.DrawTexture(new Rect(cx + bw - bl, cy + bh - 2f, bl, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(cx + bw - 2f, cy + bh - bl, 2f, bl), _whiteTex);
+
+            // Top-left military UAV header + pulsing REC indicator
+            string camStr = snap.ImagingMode == BellyCamImagingMode.ThermalWhot ? "IR-WHOT"
+                          : (snap.ImagingMode == BellyCamImagingMode.Nvg ? "LLTV-NVG" : "EO-DAY");
+            bool blink = ((int)(Time.unscaledTime * 2.5f) % 2) == 0;
+            Color recCol = blink ? new Color(1.0f, 0.25f, 0.22f, 0.96f) : new Color(0.65f, 0.16f, 0.16f, 0.55f);
+
+            DrawOutlinedLabel(new Rect(28f, 24f, 440f, 24f), "ORLAN-10 // RECON BDA FEED", _osdLeftStyle, hudCol);
+            DrawOutlinedLabel(new Rect(28f, 48f, 320f, 22f), "● REC   TARGET IMPACT TRACK", _smallLeftStyle, recCol);
+
+            // Live BDA Casualty / Kill Confirmation readout!
+            if (snap.UavBdaConfirmedKills > 0)
+            {
+                Color kiaCol = new Color(0.32f, 1.0f, 0.48f, 0.98f);
+                DrawOutlinedLabel(new Rect(28f, 74f, 420f, 26f), $"BDA CONFIRM: {snap.UavBdaConfirmedKills} KIA", _osdLeftStyle, kiaCol);
+            }
+            else if (snap.UavBdaTargetsInZone > 0)
+            {
+                Color assessCol = new Color(1.0f, 0.84f, 0.30f, 0.94f);
+                DrawOutlinedLabel(new Rect(28f, 74f, 420f, 24f), $"BDA ASSESSING ({snap.UavBdaTargetsInZone} IN BLAST ZONE)", _smallLeftStyle, assessCol);
+            }
+            else
+            {
+                DrawOutlinedLabel(new Rect(28f, 74f, 420f, 22f), "BDA STATUS: IMPACT OBSERVED", _smallLeftStyle, new Color(hudCol.r, hudCol.g, hudCol.b, 0.80f));
+            }
+
+            // Top-right sensor telemetry
+            float rem = Mathf.Max(0f, snap.UavBdaDuration - snap.UavBdaElapsed);
+            DrawOutlinedLabel(new Rect(w - 360f, 24f, 332f, 24f), $"SENSOR: {camStr}   ZOOM: {snap.UavBdaZoomFactor:F1}x", _osdRightStyle, hudCol);
+            DrawOutlinedLabel(new Rect(w - 360f, 48f, 332f, 22f), $"ALT: {snap.UavBdaAltMeters:F0}M   SLANT: {snap.UavBdaSlantRange:F0}M   HDG: {Mathf.RoundToInt(snap.UavBdaHeadingDeg):000}°", _osdRightStyle, hudCol);
+
+            // Bottom-left grid + countdown bar
+            DrawOutlinedLabel(new Rect(28f, h - 78f, 380f, 22f), $"IMPACT GRID {snap.UavBdaTargetX:+0000;-0000}E / {snap.UavBdaTargetZ:+0000;-0000}N   BDA {rem:F1}s", _smallLeftStyle, hudCol);
+
+            float barW = 240f;
+            float frac = snap.UavBdaDuration > 0.1f ? Mathf.Clamp01(rem / snap.UavBdaDuration) : 0f;
+            GUI.color = new Color(0.10f, 0.12f, 0.10f, 0.72f);
+            GUI.DrawTexture(new Rect(28f, h - 52f, barW, 6f), _whiteTex);
+            GUI.color = new Color(hudCol.r, hudCol.g, hudCol.b, 0.88f);
+            GUI.DrawTexture(new Rect(28f, h - 52f, barW * frac, 6f), _whiteTex);
+
+            // Bottom-center crisp control strip
+            DrawOutlinedLabel(
+                new Rect(w * 0.5f - 340f, h - 38f, 680f, 24f),
+                $"[{FpvConfig.KeyBellyCamImaging.Value}] EO/WHOT/NVG   [SCROLL] ZOOM   [SPACE] RETURN TO PMC   [{FpvConfig.ToggleDroneHotkey.Value}] NEXT DRONE",
+                _smallCenterStyle,
+                new Color(hudCol.r, hudCol.g, hudCol.b, 0.86f));
+
+            GUI.color = prev;
+        }
+
+        private void DrawReconPingMarker(float w, float h, in TelemetrySnapshot snap)
+        {
+            float sx = snap.ReconPingScreenPos.x;
+            float sy = h - snap.ReconPingScreenPos.y;
+            if (sx < 16f || sx > w - 16f || sy < 16f || sy > h - 16f)
+                return;
+
+            float fade = Mathf.Clamp01(snap.ReconPingRemaining / 2.5f);
+            Color col = snap.ReconPingIsHostile
+                ? new Color(1.0f, 0.34f, 0.24f, 0.90f * fade)
+                : new Color(0.35f, 0.92f, 1.0f, 0.88f * fade);
+
+            Color prev = GUI.color;
+            GUI.color = col;
+            // Clean tactical corner diamond / bracket reticle
+            const float r = 8f;
+            GUI.DrawTexture(new Rect(sx - r, sy - r, 5f, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(sx - r, sy - r, 2f, 5f), _whiteTex);
+            GUI.DrawTexture(new Rect(sx + r - 5f, sy - r, 5f, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(sx + r - 2f, sy - r, 2f, 5f), _whiteTex);
+            GUI.DrawTexture(new Rect(sx - r, sy + r - 2f, 5f, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(sx - r, sy + r - 5f, 2f, 5f), _whiteTex);
+            GUI.DrawTexture(new Rect(sx + r - 5f, sy + r - 2f, 5f, 2f), _whiteTex);
+            GUI.DrawTexture(new Rect(sx + r - 2f, sy + r - 5f, 2f, 5f), _whiteTex);
+            GUI.DrawTexture(new Rect(sx - 1.5f, sy - 1.5f, 3f, 3f), _whiteTex);
+            GUI.color = prev;
+
+            string tag = snap.ReconPingIsHostile
+                ? $"TGT {Mathf.RoundToInt(snap.ReconPingDistance)}M"
+                : $"PING {Mathf.RoundToInt(snap.ReconPingDistance)}M";
+            DrawOutlinedLabel(new Rect(sx - 56f, sy + 12f, 112f, 20f), tag, _smallCenterStyle, col);
         }
 
         private void DrawStatusToast(float w, float h, string text, float alpha, bool inFlight, bool isWarning)

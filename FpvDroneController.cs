@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
 using BSG.CameraEffects;
 using Comfort.Common;
 using EFT;
@@ -38,6 +40,7 @@ namespace FpvDrone
         private FpvOsdOverlay _osd;
         private FpvBotAntiAir _botAntiAir;
         private FpvOperatorProps _operatorProps;
+        private EnemyFpvThreatManager _enemyFpvThreat;
         private DronePreset _activePreset;
 
         // Deploy & visor transition state
@@ -64,6 +67,29 @@ namespace FpvDrone
         private bool _staticFadeIsShotDown;
         private float _staticFadeTimer;
         private float _staticFadeDuration;
+
+        // Recon UAV BDA Kill-Cam state (post-kamikaze overhead spotter feed)
+        private bool _isUavBda;
+        private float _bdaTimer;
+        private float _bdaDuration;
+        private Vector3 _bdaTargetPos;
+        private Vector3 _bdaCamPos;
+        private Quaternion _bdaCamRot;
+        private float _bdaOrbitAngle;
+        private float _bdaOrbitRadius;
+        private float _bdaOrbitHeight;
+        private float _bdaCurrentFov;
+        private bool _bdaImagingApplied;
+        private readonly List<BotOwner> _bdaTrackedBots = new List<BotOwner>(16);
+        private int _bdaConfirmedKills;
+        private int _bdaTargetsInZone;
+        private const float BdaCutFlashDuration = 0.22f;
+
+        // Tactical Drone Recon Ping (laser-mark while flying/BDA -> stays visible on-foot for ReconPingDurationSeconds!)
+        private bool _hasReconPing;
+        private Vector3 _reconPingWorldPos;
+        private float _reconPingExpireTime;
+        private bool _reconPingHitBot;
         private int _droneDamageHits;
         private int _droneMaxHits = 2;
         private float _shotDownSpiralTimer;
@@ -99,6 +125,13 @@ namespace FpvDrone
         private float _homeBearingDeg;
         private float _nextBotSoundTime;
         private float _nextRssiSampleTime;
+        private float _nextOrbitWakeTime;
+
+        // Soft-reflected ORBIT Ghost-Sleep drone bubble wake (zero hard dependency on ORBIT)
+        private static bool _orbitChecked;
+        private static MethodInfo _orbitSetSleepAllowed;
+        private readonly HashSet<BotOwner> _orbitWokenBots = new HashSet<BotOwner>();
+        private readonly List<BotOwner> _orbitReleaseScratch = new List<BotOwner>(16);
 
         // Belly-Cam imaging mode & saved PMC Thermal/NVG state
         private BellyCamImagingMode _imagingMode = BellyCamImagingMode.Day;
@@ -169,6 +202,8 @@ namespace FpvDrone
             _botAntiAir.Reset();
             _operatorProps = _operatorProps ?? new FpvOperatorProps();
             _operatorProps.Cleanup();
+            _enemyFpvThreat = _enemyFpvThreat ?? new EnemyFpvThreatManager();
+            _enemyFpvThreat.Initialize(gameWorld);
             _deployPhase = DeployPhase.None;
             _deployTimer = 0f;
             _vtxLockTimer = 0f;
@@ -178,6 +213,10 @@ namespace FpvDrone
             _nextAllowedLaunchTime = 0f;
             _launchQueued = false;
             _toastExpireTime = 0f;
+            _hasReconPing = false;
+            _bdaTrackedBots.Clear();
+            _bdaConfirmedKills = 0;
+            _bdaTargetsInZone = 0;
             ActiveInstance = this;
             IsFlying = false;
         }
@@ -213,6 +252,9 @@ namespace FpvDrone
 
             // Dynamically resolve GameWorld.MainPlayer every tick for Redeploy compatibility
             Player currentPlayer = ResolveCurrentMainPlayer();
+
+            // Tick Enemy Kamikaze FPV Drone threat (only active on-foot; automatically retires if you launch your own drone)
+            _enemyFpvThreat?.Update(currentPlayer, IsFlying || _deployPhase != DeployPhase.None, ShowToast);
 
             // Decay purely-visual post-exit visor lift-up wipe (player already has 100% control!)
             if (_exitLiftTimer > 0f)
@@ -290,9 +332,16 @@ namespace FpvDrone
             }
 
             // Allow manual exit via hotkey EVEN IF F12 ConfigurationManager or Escape menu is open
-            if (!_isStaticFade && Input.GetKeyDown(FpvConfig.ToggleDroneHotkey.Value))
+            if (!_isStaticFade && !_isUavBda && Input.GetKeyDown(FpvConfig.ToggleDroneHotkey.Value))
             {
                 ExitDrone("Operator exited");
+                return;
+            }
+
+            // Recon UAV BDA Kill-Cam: overhead loitering spotter camera after kamikaze impact
+            if (_isUavBda)
+            {
+                UpdateUavBda(currentPlayer);
                 return;
             }
 
@@ -416,6 +465,11 @@ namespace FpvDrone
                     TriggerKamikaze(currentPlayer, _physics.Position, Vector3.up, "MANUAL OPERATOR DETONATE");
                     return;
                 }
+
+                if (FpvConfig.KeyReconPing.Value != KeyCode.None && Input.GetKeyDown(FpvConfig.KeyReconPing.Value))
+                {
+                    TryPlaceReconPing();
+                }
             }
 
             // Step quadcopter physics & split swept collision
@@ -462,6 +516,13 @@ namespace FpvDrone
                     StartStaticFade(0.95f, false);
                     return;
                 }
+            }
+
+            // Wake ORBIT Ghost-Sleeping bots within DroneOrbitWakeRadiusMeters of airborne drone (sampled every 0.6s)
+            if (Time.unscaledTime >= _nextOrbitWakeTime)
+            {
+                _nextOrbitWakeTime = Time.unscaledTime + 0.60f;
+                UpdateOrbitDroneBubbleWake();
             }
 
             // Decay analog AA hit/near-miss VTX glitch
@@ -525,16 +586,31 @@ namespace FpvDrone
 
         private void ApplyDroneCameraTransformAndCulling(CameraManager camMgr)
         {
-            if (camMgr == null || camMgr.Camera == null || _physics == null)
+            if (camMgr == null || camMgr.Camera == null)
+                return;
+            if (!_isUavBda && _physics == null)
                 return;
 
             Camera cam = camMgr.Camera;
-            if (!_isStaticFade)
+            float targetFov;
+
+            if (_isUavBda)
             {
-                cam.transform.SetPositionAndRotation(_physics.CameraWorldPos, _physics.CameraWorldRot);
+                if (_bdaTimer >= BdaCutFlashDuration)
+                {
+                    cam.transform.SetPositionAndRotation(_bdaCamPos, _bdaCamRot);
+                }
+                targetFov = _bdaCurrentFov;
+            }
+            else
+            {
+                if (!_isStaticFade)
+                {
+                    cam.transform.SetPositionAndRotation(_physics.CameraWorldPos, _physics.CameraWorldRot);
+                }
+                targetFov = _physics.IsBellyCam ? 82f : _activePreset.FovDeg;
             }
 
-            float targetFov = _physics.IsBellyCam ? 82f : _activePreset.FovDeg;
             if (Mathf.Abs(cam.fieldOfView - targetFov) > 0.05f)
             {
                 cam.fieldOfView = targetFov;
@@ -546,17 +622,19 @@ namespace FpvDrone
 
             if (FpvConfig.FollowDroneLodBoost.Value)
             {
-                // Disable Unity baked Umbra occlusion culling while airborne so unbaked sky cells never hide walls/buildings
+                // Optionally disable Unity baked Umbra occlusion culling while airborne so unbaked sky cells never hide walls/buildings
                 // (GPU frustum culling remains active; original flag is restored cleanly in ExitDrone).
-                if (cam.useOcclusionCulling)
+                if (FpvConfig.DisableOcclusionWhileAirborne.Value && cam.useOcclusionCulling)
                 {
                     cam.useOcclusionCulling = false;
                 }
 
-                // Compensate Unity screen-height LOD metric for wide FPV FOV (108° vs ~60°)
+                // Balanced wide-FOV LOD compensation (capped 2.4..3.4 to keep Woods/Shoreline airborne FPS high!)
                 float baseFov = Mathf.Clamp(_savedCamFov > 10f ? _savedCamFov : 60f, 40f, 80f);
                 float fovScale = Mathf.Tan(targetFov * 0.5f * Mathf.Deg2Rad) / Mathf.Tan(baseFov * 0.5f * Mathf.Deg2Rad);
-                float targetLodBias = Mathf.Clamp(_savedLodBias * fovScale * 1.25f, 4.2f, 6.5f);
+                float targetLodBias = _isUavBda
+                    ? Mathf.Clamp(_savedLodBias * 1.45f, 2.5f, 3.6f)
+                    : Mathf.Clamp(_savedLodBias * fovScale * 1.12f, 2.4f, 3.4f);
 
                 if (_camLodBiasCtrl != null && _camLodBiasCtrl.enabled)
                 {
@@ -568,16 +646,10 @@ namespace FpvDrone
                     QualitySettings.lodBias = targetLodBias;
                 }
 
-                float minFarClip = Mathf.Max(_savedFarClip, 1600f);
+                float minFarClip = Mathf.Max(_savedFarClip, 1050f);
                 if (cam.farClipPlane < minFarClip - 1f)
                 {
                     cam.farClipPlane = minFarClip;
-                }
-
-                float minShadow = Mathf.Max(_savedShadowDist, 100f);
-                if (QualitySettings.shadowDistance < minShadow - 0.5f)
-                {
-                    QualitySettings.shadowDistance = minShadow;
                 }
             }
 
@@ -585,11 +657,19 @@ namespace FpvDrone
             // BSG's PerfectCullingCrossSceneVolumes are only baked at walkable player height (~0-6m AGL).
             // Clamping airborne ObservePosition down to ground+2.2m directly below the drone keeps PerfectCulling
             // inside valid baked visibility cells instead of hitting empty sky cells ("weird empty patches")!
-            Vector3 observePos = _physics.CameraWorldPos;
-            float agl = _physics.AltitudeAboveGround;
-            if (agl > 4.5f && agl < 250f)
+            Vector3 observePos;
+            if (_isUavBda)
             {
-                observePos.y = _physics.Position.y - agl + 2.2f;
+                observePos = _bdaTargetPos + Vector3.up * 2.2f;
+            }
+            else
+            {
+                observePos = _physics.CameraWorldPos;
+                float agl = _physics.AltitudeAboveGround;
+                if (agl > 4.5f && agl < 250f)
+                {
+                    observePos.y = _physics.Position.y - agl + 2.2f;
+                }
             }
             CurrentCullingObservePos = observePos;
             HasCullingObservePos = true;
@@ -640,8 +720,11 @@ namespace FpvDrone
             bool showWizard = _hidInput != null && _hidInput.IsWizardActive;
             bool showStick = FpvConfig.ShowLiveStickMonitor.Value;
             bool showTransitions = _deployPhase != DeployPhase.None || _vtxLockTimer > 0f || _exitLiftTimer > 0f;
+            bool showReconPing = _hasReconPing && Time.unscaledTime < _reconPingExpireTime && FpvConfig.ReconPingDurationSeconds.Value > 0.5f;
+            if (_hasReconPing && Time.unscaledTime >= _reconPingExpireTime)
+                _hasReconPing = false;
 
-            if (!IsFlying && !showStick && !showWizard && !showToast && !showTransitions)
+            if (!IsFlying && !showStick && !showWizard && !showToast && !showTransitions && !showReconPing)
                 return;
 
             BuildTelemetrySnapshot(showToast);
@@ -661,7 +744,35 @@ namespace FpvDrone
         {
             _snapshot.IsFlying = IsFlying;
             _snapshot.IsStaticFade = _isStaticFade;
+            _snapshot.IsUavBda = _isUavBda;
+            _snapshot.UavBdaInCutFlash = _isUavBda && _bdaTimer < BdaCutFlashDuration;
+            _snapshot.UavBdaElapsed = _bdaTimer;
+            _snapshot.UavBdaDuration = _bdaDuration;
+            _snapshot.UavBdaSlantRange = _isUavBda ? Vector3.Distance(_bdaCamPos, _bdaTargetPos) : 0f;
+            _snapshot.UavBdaAltMeters = _isUavBda ? Mathf.Max(0f, _bdaCamPos.y - _bdaTargetPos.y) : 0f;
+            _snapshot.UavBdaZoomFactor = _isUavBda ? Mathf.Clamp(68f / Mathf.Max(15f, _bdaCurrentFov), 0.9f, 4.0f) : 1f;
+            _snapshot.UavBdaHeadingDeg = _isUavBda ? ((_bdaOrbitAngle + 180f) % 360f + 360f) % 360f : 0f;
+            _snapshot.UavBdaTargetX = Mathf.RoundToInt(_bdaTargetPos.x);
+            _snapshot.UavBdaTargetZ = Mathf.RoundToInt(_bdaTargetPos.z);
+            _snapshot.UavBdaConfirmedKills = _bdaConfirmedKills;
+            _snapshot.UavBdaTargetsInZone = _bdaTargetsInZone;
             _snapshot.StaticFadeIsDetonation = _staticFadeIsDetonation;
+
+            // Project active Tactical Recon Ping into live screen space (works both airborne & on-foot!)
+            _snapshot.HasReconPing = false;
+            if (_hasReconPing && Time.unscaledTime < _reconPingExpireTime && CameraManager.Exist && CameraManager.Instance?.Camera != null)
+            {
+                Camera cam = CameraManager.Instance.Camera;
+                Vector3 sp = cam.WorldToScreenPoint(_reconPingWorldPos);
+                if (sp.z > 0.5f)
+                {
+                    _snapshot.HasReconPing = true;
+                    _snapshot.ReconPingScreenPos = new Vector2(sp.x, sp.y);
+                    _snapshot.ReconPingDistance = Vector3.Distance(cam.transform.position, _reconPingWorldPos);
+                    _snapshot.ReconPingRemaining = Mathf.Max(0f, _reconPingExpireTime - Time.unscaledTime);
+                    _snapshot.ReconPingIsHostile = _reconPingHitBot;
+                }
+            }
             _snapshot.StaticFadeIsShotDown = _staticFadeIsShotDown;
             _snapshot.StaticFadeElapsed = _staticFadeTimer;
             _snapshot.StaticFadeProgress = _staticFadeDuration > 0.01f ? Mathf.Clamp01(_staticFadeTimer / _staticFadeDuration) : 1f;
@@ -1168,11 +1279,14 @@ namespace FpvDrone
 
         private void TriggerKamikaze(Player mainPlayer, Vector3 pos, Vector3 normal, string cause)
         {
-            if (_isStaticFade)
+            if (_isStaticFade || _isUavBda)
                 return;
 
             string safeCause = string.IsNullOrEmpty(cause) ? "IMPACT" : cause;
             Plugin.Log?.LogInfo($"[FpvDrone] Kamikaze impact: {safeCause}!");
+
+            // Snapshot alive bots near impact BEFORE detonation so Recon UAV BDA displays exact live KIA confirmations!
+            CaptureBdaBlastZoneBots(pos, 24f);
 
             _physics?.MuteAudio();
             FpvMunitions.TriggerKamikazeExplosion(
@@ -1184,7 +1298,225 @@ namespace FpvDrone
                 _activePreset.KamikazePowerMult,
                 _activePreset.KamikazeRadiusMult);
 
-            StartStaticFade(FpvConfig.StaticFadeAfterDetonateSeconds.Value, isDetonation: true, isShotDown: false);
+            if (FpvConfig.EnableUavBdaCam.Value)
+            {
+                StartUavBda(pos);
+            }
+            else
+            {
+                StartStaticFade(FpvConfig.StaticFadeAfterDetonateSeconds.Value, isDetonation: true, isShotDown: false);
+            }
+        }
+
+        private void CaptureBdaBlastZoneBots(Vector3 impactPos, float radiusMeters)
+        {
+            _bdaTrackedBots.Clear();
+            _bdaConfirmedKills = 0;
+            _bdaTargetsInZone = 0;
+
+            try
+            {
+                if (!Singleton<IBotGame>.Instantiated)
+                    return;
+
+                BotsController bc = Singleton<IBotGame>.Instance?.BotsController;
+                if (bc?.Bots?.BotOwners == null)
+                    return;
+
+                float rSqr = radiusMeters * radiusMeters;
+                foreach (BotOwner bot in bc.Bots.BotOwners)
+                {
+                    if (bot == null || bot.IsDead || bot.BotState != EBotState.Active)
+                        continue;
+                    if ((bot.Position - impactPos).sqrMagnitude <= rSqr)
+                    {
+                        _bdaTrackedBots.Add(bot);
+                    }
+                }
+                _bdaTargetsInZone = _bdaTrackedBots.Count;
+            }
+            catch { }
+        }
+
+        private void RefreshBdaKillCount()
+        {
+            if (_bdaTrackedBots.Count == 0)
+                return;
+
+            int kia = 0;
+            for (int i = 0; i < _bdaTrackedBots.Count; i++)
+            {
+                BotOwner b = _bdaTrackedBots[i];
+                if (b == null || b.IsDead || b.HealthController == null || !b.HealthController.IsAlive)
+                {
+                    kia++;
+                }
+            }
+            _bdaConfirmedKills = kia;
+        }
+
+        private void TryPlaceReconPing()
+        {
+            if (FpvConfig.ReconPingDurationSeconds.Value <= 0.5f)
+                return;
+            if (!CameraManager.Exist || CameraManager.Instance?.Camera == null)
+                return;
+
+            Camera cam = CameraManager.Instance.Camera;
+            Ray ray = new Ray(cam.transform.position + cam.transform.forward * 0.45f, cam.transform.forward);
+            int botMask = (int)LayersMaskController.PlayerMask | (int)LayersMaskController.HitColliderMask;
+            int worldMask = (int)LayersMaskController.HighPolyWithTerrainNoGrassMask;
+
+            bool hitBot = false;
+            Vector3 markPos;
+            if (Physics.Raycast(ray, out RaycastHit botHit, 450f, botMask, QueryTriggerInteraction.Collide))
+            {
+                markPos = botHit.point + Vector3.up * 0.35f;
+                hitBot = true;
+            }
+            else if (Physics.Raycast(ray, out RaycastHit worldHit, 450f, worldMask, QueryTriggerInteraction.Ignore))
+            {
+                markPos = worldHit.point + Vector3.up * 0.35f;
+            }
+            else
+            {
+                return;
+            }
+
+            _hasReconPing = true;
+            _reconPingWorldPos = markPos;
+            _reconPingHitBot = hitBot;
+            _reconPingExpireTime = Time.unscaledTime + FpvConfig.ReconPingDurationSeconds.Value;
+            _physics?.PlayArmChirp(true);
+            float dist = Vector3.Distance(cam.transform.position, markPos);
+            ShowToast(hitBot ? $"HOSTILE MARKED ({dist:F0}M)" : $"RECON PING ({dist:F0}M)", 1.5f, hitBot);
+        }
+
+        private void StartUavBda(Vector3 impactPos)
+        {
+            _isUavBda = true;
+            _isStaticFade = false;
+            _bdaTimer = 0f;
+            _bdaDuration = Mathf.Clamp(FpvConfig.UavBdaDurationSeconds.Value, 1.5f, 12.0f) + BdaCutFlashDuration;
+            _bdaTargetPos = impactPos;
+            _bdaCurrentFov = Mathf.Clamp(FpvConfig.UavBdaFovDegrees.Value, 20f, 75f);
+            _bdaImagingApplied = false;
+            _botAntiAir?.ReleaseAllTriggers();
+            _physics?.MuteAudio();
+
+            // Check ceiling height so indoor kamikaze hits (Factory/Interchange/Labs) stay cleanly inside the room
+            int worldMask = (int)LayersMaskController.HighPolyWithTerrainNoGrassMask;
+            float desiredAlt = Mathf.Clamp(FpvConfig.UavBdaAltitudeMeters.Value, 18f, 110f);
+            Vector3 probeOrigin = impactPos + Vector3.up * 1.2f;
+            if (Physics.Raycast(probeOrigin, Vector3.up, out RaycastHit ceilHit, desiredAlt + 3f, worldMask, QueryTriggerInteraction.Ignore))
+            {
+                _bdaOrbitHeight = Mathf.Clamp(ceilHit.distance - 1.4f, 4.5f, desiredAlt);
+                _bdaOrbitRadius = Mathf.Clamp(_bdaOrbitHeight * 0.65f, 3.5f, 26f);
+            }
+            else
+            {
+                _bdaOrbitHeight = desiredAlt;
+                _bdaOrbitRadius = Mathf.Clamp(desiredAlt * 0.48f, 14f, 44f);
+            }
+
+            _bdaOrbitAngle = (_physics != null ? _physics.YawDeg + 145f : UnityEngine.Random.Range(0f, 360f)) % 360f;
+            ComputeUavBdaPose();
+            Plugin.Log?.LogInfo($"[FpvDrone] Recon UAV BDA feed active ({_bdaDuration - BdaCutFlashDuration:F1}s, alt={_bdaOrbitHeight:F1}m, radius={_bdaOrbitRadius:F1}m).");
+        }
+
+        private void ComputeUavBdaPose()
+        {
+            int worldMask = (int)LayersMaskController.HighPolyWithTerrainNoGrassMask;
+            float rad = _bdaOrbitAngle * Mathf.Deg2Rad;
+            Vector3 desiredOffset = new Vector3(Mathf.Sin(rad) * _bdaOrbitRadius, _bdaOrbitHeight, Mathf.Cos(rad) * _bdaOrbitRadius);
+            Vector3 anchor = _bdaTargetPos + Vector3.up * 1.2f;
+            Vector3 desiredPos = anchor + desiredOffset;
+
+            // Pull camera forward if a wall/pillar/beam sits between the impact crater and the loiter orbit
+            Vector3 dir = desiredPos - anchor;
+            float dist = dir.magnitude;
+            if (dist > 1.0f && Physics.SphereCast(anchor, 0.35f, dir / dist, out RaycastHit hit, dist, worldMask, QueryTriggerInteraction.Ignore))
+            {
+                desiredPos = anchor + (dir / dist) * Mathf.Max(2.5f, hit.distance - 0.6f);
+            }
+
+            // Subtle military gimbal stabilization micro-drift
+            float t = _bdaTimer;
+            Vector3 aimTarget = _bdaTargetPos + new Vector3(
+                Mathf.Sin(t * 1.15f) * 0.35f,
+                0.7f + Mathf.Cos(t * 0.85f) * 0.18f,
+                Mathf.Cos(t * 1.35f) * 0.35f);
+
+            _bdaCamPos = desiredPos;
+            Vector3 lookVec = aimTarget - _bdaCamPos;
+            _bdaCamRot = lookVec.sqrMagnitude > 0.01f
+                ? Quaternion.LookRotation(lookVec.normalized, Vector3.up)
+                : Quaternion.Euler(70f, _bdaOrbitAngle + 180f, 0f);
+        }
+
+        private void UpdateUavBda(Player currentPlayer)
+        {
+            // Pressing F7 skips BDA & immediately queues next drone
+            if (Input.GetKeyDown(FpvConfig.ToggleDroneHotkey.Value))
+            {
+                ExitDrone("Operator skipped UAV BDA -> queuing next drone", skipVisorAnim: true);
+                _launchQueued = true;
+                ShowToast("LAUNCHING NEXT DRONE...", 1.0f, false);
+                return;
+            }
+
+            // Pressing Space or Escape exits BDA early back to PMC
+            if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Escape))
+            {
+                ExitDrone("Operator exited UAV BDA feed");
+                return;
+            }
+
+            // Live imaging mode flip (C = DAY EO / THERMAL WHOT / NVG) + mouse scroll telephoto zoom!
+            if (_bdaTimer >= BdaCutFlashDuration)
+            {
+                if (!_bdaImagingApplied)
+                {
+                    _bdaImagingApplied = true;
+                    ApplyBellyCamImaging(FpvConfig.UavBdaStartImagingMode.Value);
+                    if (CameraManager.Exist && CameraManager.Instance != null && CameraManager.Instance.Camera != null)
+                    {
+                        MarkPerfectCullingDirty(CameraManager.Instance.Camera);
+                    }
+                }
+
+                if (Input.GetKeyDown(FpvConfig.KeyBellyCamImaging.Value))
+                {
+                    ApplyBellyCamImaging(NextImagingMode(_imagingMode));
+                }
+
+                if (FpvConfig.KeyReconPing.Value != KeyCode.None && Input.GetKeyDown(FpvConfig.KeyReconPing.Value))
+                {
+                    TryPlaceReconPing();
+                }
+
+                float scroll = Input.mouseScrollDelta.y;
+                if (Mathf.Abs(scroll) > 0.01f)
+                {
+                    _bdaCurrentFov = Mathf.Clamp(_bdaCurrentFov - scroll * 4.5f, 18f, 75f);
+                }
+            }
+
+            RefreshBdaKillCount();
+            float dt = Time.unscaledDeltaTime;
+            _bdaTimer += dt;
+            _bdaOrbitAngle = (_bdaOrbitAngle + 14.0f * dt) % 360f;
+            ComputeUavBdaPose();
+
+            if (CameraManager.Exist && CameraManager.Instance != null)
+            {
+                ApplyDroneCameraTransformAndCulling(CameraManager.Instance);
+            }
+
+            if (_bdaTimer >= _bdaDuration)
+            {
+                ExitDrone("Recon UAV BDA confirmation complete");
+            }
         }
 
         private void StartStaticFade(float duration, bool isDetonation, bool isShotDown = false)
@@ -1517,6 +1849,9 @@ namespace FpvDrone
                 _pendingDamageExit = false;
                 _pendingExitReason = null;
                 _isStaticFade = false;
+                _isUavBda = false;
+                _bdaTimer = 0f;
+                _bdaImagingApplied = false;
                 _staticFadeIsDetonation = false;
                 _staticFadeIsShotDown = false;
                 _shotDownSpiralTimer = 0f;
@@ -1524,6 +1859,7 @@ namespace FpvDrone
                 _underAaFireUntil = 0f;
                 _botAntiAir?.Reset();
                 _operatorProps?.SetVisible(false);
+                ReleaseAllOrbitDroneWake();
 
                 // Purely visual 0.22s goggles flip-up wipe on normal exit (0ms skipped on combat/damage exit!)
                 if (!skipVisorAnim && FpvConfig.EnableDeployAnimation.Value)
@@ -1683,12 +2019,133 @@ namespace FpvDrone
                         DetailObjectDistance = t.detailObjectDistance,
                         HeightmapPixelError = t.heightmapPixelError
                     };
-                    t.treeBillboardDistance = Mathf.Max(t.treeBillboardDistance, 180f);
-                    t.detailObjectDistance = Mathf.Max(t.detailObjectDistance, 140f);
-                    t.heightmapPixelError = Mathf.Min(t.heightmapPixelError, 4f);
+                    t.treeBillboardDistance = Mathf.Max(t.treeBillboardDistance, 125f);
+                    t.heightmapPixelError = Mathf.Min(t.heightmapPixelError, 8f);
                 }
             }
             catch { }
+        }
+
+        private static void EnsureOrbitWakeMethodResolved()
+        {
+            if (_orbitChecked)
+                return;
+
+            _orbitChecked = true;
+            try
+            {
+                Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+                for (int i = 0; i < assemblies.Length; i++)
+                {
+                    Type t = null;
+                    try { t = assemblies[i].GetType("Orbit.Api.OrbitBotControl", false); }
+                    catch { }
+                    if (t != null)
+                    {
+                        _orbitSetSleepAllowed = t.GetMethod(
+                            "SetBotSleepAllowed",
+                            BindingFlags.Public | BindingFlags.Static,
+                            null,
+                            new[] { typeof(BotOwner), typeof(bool), typeof(string) },
+                            null);
+                        break;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void UpdateOrbitDroneBubbleWake()
+        {
+            float wakeRadius = FpvConfig.DroneOrbitWakeRadiusMeters.Value;
+            if (wakeRadius <= 1f || _physics == null)
+            {
+                if (_orbitWokenBots.Count > 0)
+                    ReleaseAllOrbitDroneWake();
+                return;
+            }
+
+            EnsureOrbitWakeMethodResolved();
+            if (_orbitSetSleepAllowed == null)
+                return;
+
+            try
+            {
+                if (!Singleton<IBotGame>.Instantiated)
+                    return;
+
+                BotsController botsCtrl = Singleton<IBotGame>.Instance?.BotsController;
+                var botOwners = botsCtrl?.Bots?.BotOwners;
+                if (botOwners == null)
+                    return;
+
+                Vector3 dronePos = _physics.Position;
+                float wakeSqr = wakeRadius * wakeRadius;
+                float releaseDist = wakeRadius + 40f;
+                float releaseSqr = releaseDist * releaseDist;
+
+                // Wake bots inside drone bubble
+                foreach (BotOwner bot in botOwners)
+                {
+                    if (bot == null || bot.IsDead || bot.BotState != EBotState.Active)
+                        continue;
+
+                    if (Vector3.SqrMagnitude(bot.Position - dronePos) <= wakeSqr)
+                    {
+                        if (_orbitWokenBots.Add(bot))
+                        {
+                            try { _orbitSetSleepAllowed.Invoke(null, new object[] { bot, false, "FpvDrone" }); }
+                            catch { }
+                        }
+                    }
+                }
+
+                // Release bots that died or moved well outside the drone bubble
+                if (_orbitWokenBots.Count > 0)
+                {
+                    _orbitReleaseScratch.Clear();
+                    foreach (BotOwner bot in _orbitWokenBots)
+                    {
+                        if (bot == null || bot.IsDead || bot.BotState != EBotState.Active
+                            || Vector3.SqrMagnitude(bot.Position - dronePos) > releaseSqr)
+                        {
+                            _orbitReleaseScratch.Add(bot);
+                        }
+                    }
+
+                    for (int i = 0; i < _orbitReleaseScratch.Count; i++)
+                    {
+                        BotOwner bot = _orbitReleaseScratch[i];
+                        _orbitWokenBots.Remove(bot);
+                        if (bot != null)
+                        {
+                            try { _orbitSetSleepAllowed.Invoke(null, new object[] { bot, true, "FpvDrone" }); }
+                            catch { }
+                        }
+                    }
+                    _orbitReleaseScratch.Clear();
+                }
+            }
+            catch { }
+        }
+
+        private void ReleaseAllOrbitDroneWake()
+        {
+            if (_orbitWokenBots.Count == 0)
+                return;
+
+            if (_orbitSetSleepAllowed != null)
+            {
+                foreach (BotOwner bot in _orbitWokenBots)
+                {
+                    if (bot != null)
+                    {
+                        try { _orbitSetSleepAllowed.Invoke(null, new object[] { bot, true, "FpvDrone" }); }
+                        catch { }
+                    }
+                }
+            }
+            _orbitWokenBots.Clear();
         }
 
         private void RestoreActiveTerrains()
@@ -1770,6 +2227,8 @@ namespace FpvDrone
             _physics = null;
             _operatorProps?.Dispose();
             _operatorProps = null;
+            _enemyFpvThreat?.Cleanup();
+            _enemyFpvThreat = null;
             _hidInput?.Dispose();
             _hidInput = null;
             _osd?.Dispose();
