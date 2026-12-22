@@ -2,17 +2,45 @@
 
 [![SPT Version](https://img.shields.io/badge/SPT-4.1.6-orange.svg)](https://sp-tarkov.com/)
 [![Framework](https://img.shields.io/badge/.NET-netstandard2.1-512BD4.svg)](https://dotnet.microsoft.com/)
+[![Release](https://img.shields.io/badge/Release-v2.7.0-0ea5e9.svg)](https://github.com/JakobS1900/SPT-FpvDrone/releases/tag/v2.7.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
+<p align="center">
+  <img src="docs/media/nexus_cover_1920x1080.png" alt="SPT-FpvDrone v2.7.0 Banner" width="100%" />
+</p>
+
 **SPT-FpvDrone** is a BepInEx client mod for **Single Player Tarkov (SPT 4.1.6)** that adds Velocidrone/Liftoff-inspired Newtonian FPV combat quadcopters, native 8-channel USB HID radio controller support (EdgeTX / RadioMaster Pocket), tactical belly-cam bombing with thermal imaging, an **`ORLAN-10` Recon UAV Battle-Damage-Assessment (BDA) Kill-Cam**, live **Enemy Kamikaze FPV Drone Threats**, realistic AI anti-air & scatter behavior, and an authentic analog 5.8 GHz goggle HUD.
+
+> **Portfolio Showcase & Commercial Videos:**
+> - **Interactive Portfolio Page:** [docs/index.html](docs/index.html) *(GitHub Pages ready)*
+> - **Official 16:9 Commercial & 9:16 Instagram Reel:** Attached to [Release v2.7.0](https://github.com/JakobS1900/SPT-FpvDrone/releases/tag/v2.7.0) *(produced with ArtCraft Suite — EffectCraft + FilmCraft — featuring original soundtrack "At The Mall In 2009")*
+
+---
+
+## Live Gameplay Showcase
+
+| Live RadioMaster Pocket 8-Ch USB HID Liftoff | Direct Kamikaze Strike + `ORLAN-10` BDA Kill-Cam |
+| :---: | :---: |
+| ![Live RadioMaster Pocket Handcam Takeoff](docs/media/fpv_launch_handcam.gif) | ![Sawmill Kamikaze Dive & ORLAN-10 Kill-Cam](docs/media/fpv_strike_bda.gif) |
+| *Real glowing RadioMaster Pocket sticks controlling snowy Woods takeoff* | *Vertical dive onto Sawmill -> EFT explosion -> live ORLAN-10 BDA feed* |
+
+---
+
+## Engineering & Architecture Portfolio Summary
+
+| Subsystem | Implementation Highlights |
+|---|---|
+| **USB HID Input Engine** | Lock-free overlapped Win32 `hid.dll` / `setupapi.dll` reader (with `winmm.dll` fallback), 11-bit 8-channel axis + switch decoding, 0 B/frame GC allocations, interactive 10s calibration wizard (`F10`), and Harmony fix preventing latched joystick switches from blocking BepInEx `F12`. |
+| **Newtonian Flight Model** | Quaternion cascaded PD attitude/rate controller (`Angle`/`Horizon`/`Acro`), Betaflight 4.4+ Actual Rates, dynamic payload mass, BLDC motor spool lag, vertical axial-inflow unloading, battery sag droop, blade-flapping torque, and VRS propwash buffeting. |
+| **Culling & World Sync** | Harmony postfix on `PerfectCullingCamera.Update` projects airborne observation into valid ground-level baked cells, disables Umbra sky-cell holes, boosts terrain LOD cleanly on exit, and soft-reflects `ORBIT` to wake bots within `180m` of the drone. |
+| **Procedural DSP Audio** | 100% runtime-synthesized low-pass brushless motor whine (`MotorAudioVolume`), speed-reactive wind rush, VRS rumble, BLHeli_S 5-tone ESC startup chime, servo drop clunk, supersonic bullet cracks, and analog VTX sync-tear noise — zero external audio dependencies. |
+| **Tactical AI & Munitions** | Routes bomb drops & warheads through EFT `Grenade.Explosion` + `SharedBallisticsCalculator`; drives throttle-scaled bot hearing, skyward anti-air bursts, cover scatter, crater investigation, and hostile shootable kamikaze FPV drones (`BallisticCollider`). |
 
 ---
 
 ## Features
 
 ### Authentic Betaflight 4.4+ & Velocidrone-Grade Flight Physics (`v2.7.0`)
-- **Newtonian Mass-Scaled Quad Physics:** Dynamic payload mass (heavier with loaded bombs, lighter after drops), realistic BLDC motor spool lag, vertical inflow unloading during high-speed dives, quadratic brushless thrust curve, Airmode idle floor, battery voltage sag droop, blade-flapping torque, and Vortex Ring State (VRS) propwash buffeting.
-- **Quaternion Cascaded PD Attitude & Rate Control** (`Angle`, `Horizon`, and full `Acro` modes — zero gimbal lock) with Betaflight Actual Rates & Classic Super-Rate curves and configurable `GravityScale` (`1.10` default for realistic wide-FOV weight).
 - **4 Ready-to-Fly Drone Presets** (cycle pre-launch with `F8`) + `Custom` F12 tuning:
   - `STRIKE-7 PG7V` — 7" kamikaze quad with bent copper contact-wire fuse and heavy PG-7V warhead.
   - `BABA-YAGA 10` — 10" heavy bomber carrying 6× VOG-25 grenades with armable backup kamikaze contact wires.
@@ -24,28 +52,12 @@
 - **3D Laser Recon Waypoint (`G`):** Press `G` in-flight or during the UAV BDA feed to drop a tactical 3D recon marker that remains visible on-foot after exiting your goggles (does not interfere with your on-foot grenade key).
 
 ### Enemy Kamikaze FPV Drone Threat (`EnemyFpvThreat`)
-- **Symmetric Drone Warfare:** Hostile kamikaze FPV drones periodically hunt your PMC (configurable interval, dive speed, HP, audio volume, and `EnemyFpvOnlyDuringHuntMode` toggle + instant `F12` test spawn). Listen for the approaching high-pitched buzzing dive and shoot it out of the sky before impact.
-
-### Native 8-Channel USB HID Radio Support (`hid.dll` + `winmm.dll` Fallback)
-- Non-blocking overlapped Win32 `hid.dll` / `setupapi.dll` background reader with full 11-bit resolution (`CH1..CH8` + buttons) and zero per-frame GC allocations.
-- Out-of-the-box **EdgeTX / RadioMaster Pocket (AETR)** mapping (`CH1–CH4` sticks, `CH5 SA` drop bomb, `CH6 SB` 3-pos flight mode, `CH7 SC` 3-pos Nose / Belly DAY / Belly Thermal WHOT, `CH8 SD` warhead ARM/DISARM) plus TBS/Spektrum, DJI, Gamepad, and Keyboard+Mouse fallback.
-- **BepInEx `F12` Latched-Switch Fix:** Automatically strips latched USB joystick buttons from `KeyboardShortcut` modifier checks so `F12` and other mod hotkeys always work reliably even while a RadioMaster Pocket is plugged in with switches flipped.
-- Built-in **10-Second Interactive Stick Auto-Calibration Wizard (`F10`)** and Live 8-Axis Stick Monitor.
+- **Symmetric Drone Warfare:** Hostile kamikaze FPV drones periodically hunt your PMC (configurable interval, dive speed, HP, audio volume, and `EnemyFpvOnlyDuringHuntMode` toggle + instant `F12` test spawn). Shoot incoming drones right out of the sky with any rifle or shotgun.
 
 ### Physical Deployment, Ground Takeoff & Operator Immersion
-- **1st-Person Physical Deploy (`F7`):** Smoothly crouches your PMC, sets the 3D quadcopter onto the raycasted ground pad ~1.2m ahead while spooling props with a synthesized **BLHeli_S 5-tone ESC startup chime**, pulls down a padded matte-black FPV goggle visor with strap-click SFX, locks onto **5.8 GHz Raceband R8**, and hands control to the drone sitting on the ground for a real liftoff.
-- **3D Operator Props:** Attaches procedural 3D FPV goggles (dual 5.8 GHz lollipop & patch antennas) and a RadioMaster-style RC transmitter to your crouched PMC so you see yourself operating the drone if you fly back past your cover.
+- **1st-Person Physical Deploy (`F7`):** Smoothly crouches your PMC, sets the 3D quadcopter onto the raycasted ground pad ~1.2m ahead while spooling props with a synthesized **BLHeli_S 5-tone ESC startup chime**, pulls down a padded matte-black FPV goggle visor, locks onto **5.8 GHz Raceband R8**, and hands control to the drone sitting on the ground for a real liftoff.
+- **3D Operator Props:** Attaches procedural 3D FPV goggles and a RadioMaster-style RC transmitter to your crouched PMC so you see yourself operating the drone if you fly back past your cover.
 - **Instant Combat Override:** Taking damage or dying mid-deploy or mid-flight exits in **0 ms** with full weapon/movement control restored immediately.
-
-### AI Anti-Air Defense, Scatter & Crater Investigation
-- **Realistic Bot Anti-Air:** Nearby Scavs & PMCs hear the drone within throttle-scaled range (`~55m`, keeping high-altitude recon stealthy), shout alert voicelines, aim skyward, and fire real bursts at the drone — **without revealing your hidden PMC**.
-- **Bot Scatter & Crater Investigation:** Nearby bots physically dive/scatter away from an armed diving drone and investigate bomb blast craters afterward.
-- **Near-Miss & Damage Model:** Fast weaving dives evade most fire; hovering draws supersonic bullet snaps, analog VTX sync-tears, prop damage (`PROP DMG` flutter & thrust loss), and violent death-spiral shoot-downs (`DRONE SHOT DOWN`).
-- **Real EFT Munitions:** Dropped VOG-25/F-1/RGD-5/M67 bombs and kamikaze warheads route through EFT's `Grenade.Explosion` + `SharedBallisticsCalculator` for full fragmentation, damage, and kill credit.
-
-### Drone-Centered LOD, ORBIT Wake & Refined Motor Audio
-- Disables baked Umbra sky-cell occlusion holes while airborne (toggleable in `F12`), projects `PerfectCullingCamera.ObservePosition` into valid ground-level baked cells, wakes **ORBIT** sleeping bots within `180m` of the airborne drone (`DroneOrbitWakeRadiusMeters`), and cleanly restores every setting on exit.
-- **Refined Procedural Audio:** Low-pass filtered brushless motor sound (`MotorAudioVolume = 0.32` default so motors sound realistic without ear fatigue), speed-reactive wind rush, VRS propwash rumble, bomb-drop servo clunk, BLHeli arming chirps, bullet cracks, and hit crunches (zero external audio files required).
 
 ---
 
@@ -67,14 +79,10 @@
 
 ---
 
-## Requirements
+## Requirements & Installation (SPT 4.1.6)
 
-- **SPT 4.1.6** (EFT `0.16.9.40743`, BepInEx `5.4.23.5`)
+- **Required:** SPT `4.1.6` (EFT `0.16.9.40743`, BepInEx `5.4.23.5`)
 - **Optional Soft Interop:** `ORBIT` (airborne drone bot wake), `SPT-HunterDirector` (enemy FPV hunt-mode gating), `SPT-ArcadeKillStreak` (`BIDEN BLAST!` drone kill popup).
-
----
-
-## Installation (SPT 4.1.6)
 
 1. Download `SPT-FpvDrone-v2.7.0.zip` from [Releases](../../releases).
 2. Extract into your SPT root folder so the plugin lands at:

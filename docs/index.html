@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPT-FpvDrone v2.7.0 — Combat FPV Quadcopters for Single Player Tarkov</title>
+  <meta name="description" content="Betaflight-grade Newtonian FPV combat drones, native Win32 8-channel EdgeTX/RadioMaster USB HID, thermal belly-cam bombing, and ORLAN-10 UAV BDA kill-cam for SPT 4.1.6." />
+  <style>
+    :root {
+      --bg: #060b16;
+      --panel: #0d1629;
+      --panel-2: #121f38;
+      --border: #1e3357;
+      --accent: #38bdf8;
+      --gold: #f59e0b;
+      --red: #ef4444;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top center, #0f1f3d 0%, var(--bg) 60%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 36px 20px 72px; }
+    .hero {
+      position: relative;
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      overflow: hidden;
+      background: var(--panel);
+      box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+      margin-bottom: 36px;
+    }
+    .hero img.cover { width: 100%; display: block; aspect-ratio: 16/9; object-fit: cover; }
+    .hero-body { padding: 28px 32px 32px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .badge {
+      font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+      padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); color: var(--accent);
+    }
+    .badge.gold { color: #fde047; border-color: rgba(245,158,11,0.5); }
+    .badge.red { color: #fca5a5; border-color: rgba(239,68,68,0.5); }
+    h1 { font-size: clamp(2rem, 4vw, 3rem); letter-spacing: -0.02em; margin-bottom: 10px; }
+    h1 span { color: var(--accent); }
+    .lead { color: var(--muted); font-size: 1.08rem; max-width: 820px; margin-bottom: 22px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 12px 22px; border-radius: 10px; font-weight: 700; text-decoration: none;
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-2px); }
+    .btn-primary { background: linear-gradient(135deg, #0284c7, #38bdf8); color: #04101f; box-shadow: 0 8px 24px rgba(56,189,248,0.28); }
+    .btn-gold { background: linear-gradient(135deg, #d97706, #f59e0b); color: #160c00; }
+    .btn-ghost { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+
+    h2 { font-size: 1.55rem; margin: 40px 0 16px; display: flex; align-items: center; gap: 10px; }
+    h2::before { content: ""; width: 6px; height: 24px; border-radius: 3px; background: var(--gold); display: inline-block; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 18px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 20px;
+    }
+    .card h3 { color: var(--accent); margin-bottom: 8px; font-size: 1.08rem; }
+    .card p { color: var(--muted); font-size: 0.95rem; }
+    .media-card { padding: 0; overflow: hidden; }
+    .media-card img { width: 100%; display: block; aspect-ratio: 16/9; object-fit: cover; }
+    .media-card .cap { padding: 14px 18px; }
+    .media-card .cap strong { display: block; color: #fde047; margin-bottom: 4px; }
+
+    table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+    th, td { padding: 12px 16px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.94rem; }
+    th { background: var(--panel-2); color: var(--accent); text-transform: uppercase; font-size: 0.78rem; letter-spacing: 0.08em; }
+    tr:last-child td { border-bottom: none; }
+    code { background: #172542; color: #7dd3fc; padding: 2px 7px; border-radius: 6px; font-size: 0.88em; }
+
+    footer { margin-top: 56px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.9rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <img class="cover" src="media/nexus_cover_1920x1080.png" alt="SPT-FpvDrone v2.7.0 Showcase Banner" />
+      <div class="hero-body">
+        <div class="badges">
+          <span class="badge">C# · .NET netstandard2.1</span>
+          <span class="badge gold">SPT 4.1.6 · BepInEx 5 + Harmony</span>
+          <span class="badge red">Native Win32 hid.dll · 8-Ch EdgeTX</span>
+          <span class="badge">MIT Open Source</span>
+        </div>
+        <h1>SPT-FpvDrone <span>v2.7.0</span></h1>
+        <p class="lead">
+          Physically simulated Betaflight 4.4+ FPV combat quadcopters for Single Player Tarkov — flown live from a real USB HID RadioMaster Pocket transmitter, complete with thermal belly-cam bombing, ORLAN-10 overhead BDA kill-cam, dynamic AI anti-air defense, and zero external audio files.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/JakobS1900/SPT-FpvDrone/releases/latest">Download v2.7.0 Release (.zip)</a>
+          <a class="btn btn-gold" href="https://github.com/JakobS1900/SPT-FpvDrone/releases/tag/v2.7.0">Watch 16:9 Commercial &amp; IG Reel</a>
+          <a class="btn btn-ghost" href="https://github.com/JakobS1900/SPT-FpvDrone">View C# Source on GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <h2>Live Gameplay Demonstrations</h2>
+    <div class="grid-2">
+      <div class="card media-card">
+        <img src="media/fpv_launch_handcam.gif" alt="Real RadioMaster Pocket handcam FPV takeoff over snowy Woods" />
+        <div class="cap">
+          <strong>Live RadioMaster Pocket 8-Ch HID Liftoff</strong>
+          <p>1st-person physical deploy, BLHeli_S 5-tone ESC arming chime, goggle visor flip-down, and snowy Woods pine takeoff controlled by real EdgeTX gimbals.</p>
+        </div>
+      </div>
+      <div class="card media-card">
+        <img src="media/fpv_strike_bda.gif" alt="Kamikaze dive onto Sawmill and ORLAN-10 Recon UAV BDA Kill-Cam" />
+        <div class="cap">
+          <strong>Direct Kamikaze Strike &amp; ORLAN-10 BDA Kill-Cam</strong>
+          <p>Vertical terminal dive onto Sawmill with flexing copper contact wires, EFT fragmentation detonation, and live overhead ORLAN-10 observation feed.</p>
+        </div>
+      </div>
+    </div>
+
+    <h2>Engineering &amp; Architecture Highlights</h2>
+    <div class="grid-3">
+      <div class="card">
+        <h3>Win32 Overlapped USB HID</h3>
+        <p>Direct P/Invoke reader against <code>hid.dll</code> &amp; <code>setupapi.dll</code> (with <code>winmm.dll</code> fallback) delivering 11-bit 8-channel radio polling on a lock-free background thread with zero per-frame GC allocations.</p>
+      </div>
+      <div class="card">
+        <h3>Newtonian Quad Dynamics</h3>
+        <p>Quaternion cascaded PD attitude/rate control (<code>Angle</code>, <code>Horizon</code>, <code>Acro</code>), dynamic payload mass, BLDC motor spool lag, axial-inflow unloading, VRS propwash buffeting, and Betaflight Actual Rates.</p>
+      </div>
+      <div class="card">
+        <h3>Culling &amp; LOD Projection</h3>
+        <p>Harmony postfix on <code>PerfectCullingCamera.Update</code> projects airborne visibility into valid ground-level baked cells, eliminates Umbra sky-cell holes, and wakes ORBIT bots within 180m.</p>
+      </div>
+      <div class="card">
+        <h3>Zero-Asset Procedural DSP</h3>
+        <p>Real-time synthesized low-pass brushless motor whine, wind rush, VRS rumble, BLHeli_S startup chimes, servo clunks, supersonic bullet snaps, and analog 5.8 GHz VTX static with zero external audio packs.</p>
+      </div>
+      <div class="card">
+        <h3>AI Anti-Air &amp; Enemy Drones</h3>
+        <p>Bots react to throttle-scaled drone noise by scattering into cover or aiming skyward with real rifle bursts, plus hostile kamikaze FPV drones with native EFT <code>BallisticCollider</code> hitboxes.</p>
+      </div>
+      <div class="card">
+        <h3>BepInEx Hotkey Harmony Fix</h3>
+        <p>Strips latched USB joystick button flags from <code>KeyboardShortcut._modifierBlockKeyCodes</code> so <code>F12</code> ConfigurationManager and mod hotkeys never stall while a physical radio is plugged in.</p>
+      </div>
+    </div>
+
+    <h2>RadioMaster Pocket (EdgeTX AETR) &amp; Keyboard Controls</h2>
+    <table>
+      <thead>
+        <tr><th>Action</th><th>RadioMaster Pocket (USB HID)</th><th>Keyboard / Mouse</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Launch / Exit Drone</td><td>—</td><td><code>F7</code></td></tr>
+        <tr><td>Cycle Drone Kit Preset</td><td>—</td><td><code>F8</code></td></tr>
+        <tr><td>10-Second Stick Auto-Calibrator</td><td>—</td><td><code>F10</code></td></tr>
+        <tr><td>Roll / Pitch / Throttle / Yaw</td><td><code>CH1 / CH2 / CH3 / CH4</code></td><td><code>W/A/S/D</code>, <code>Q/E</code>, <code>Shift/Ctrl</code>, Mouse</td></tr>
+        <tr><td>Drop Bomb (VOG-25 / F-1 / M67)</td><td><code>CH5 (SA)</code></td><td><code>Space</code></td></tr>
+        <tr><td>Flight Mode (ANGLE / HORIZON / ACRO)</td><td><code>CH6 (SB 3-pos)</code></td><td><code>M</code></td></tr>
+        <tr><td>Camera (NOSE / BELLY DAY / THERMAL)</td><td><code>CH7 (SC 3-pos)</code></td><td><code>B</code> / <code>C</code></td></tr>
+        <tr><td>Arm / Disarm Contact-Wire Warhead</td><td><code>CH8 (SD)</code></td><td><code>R</code></td></tr>
+        <tr><td>3D Recon Waypoint Ping (In-Flight / BDA)</td><td>—</td><td><code>G</code></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Action Gallery</h2>
+    <div class="grid-3">
+      <div class="card media-card">
+        <img src="media/hero_handcam_flight.jpg" alt="Snowy Woods FPV flight with RadioMaster Pocket handcam" />
+        <div class="cap"><strong>Live RadioMaster Pocket Telemetry</strong><p>Soaring over winter Woods with analog MAX7456 OSD.</p></div>
+      </div>
+      <div class="card media-card">
+        <img src="media/hero_dive_impact.jpg" alt="Terminal dive over Sawmill target" />
+        <div class="cap"><strong>Terminal Kamikaze Dive</strong><p>Direct contact-wire dive onto Sawmill compound.</p></div>
+      </div>
+      <div class="card media-card">
+        <img src="media/hero_orlan10_bda.jpg" alt="ORLAN-10 overhead kill-cam confirming blast" />
+        <div class="cap"><strong>ORLAN-10 Overhead BDA</strong><p>Post-strike recon orbit confirming fireball and KIA.</p></div>
+      </div>
+    </div>
+
+    <footer>
+      <span>Built by <strong>Jakob Stanfield</strong> (<a href="https://github.com/JakobS1900">JakobS1900</a>) · MIT License</span>
+      <span>Showcase Soundtrack: <em>At The Mall In 2009</em> (original) · Produced with ArtCraft Suite (EffectCraft + FilmCraft)</span>
+    </footer>
+  </div>
+</body>
+</html>
